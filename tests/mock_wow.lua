@@ -1,0 +1,784 @@
+-- A mock of the World of Warcraft API for testing Guild Donor: one shared world
+-- (server clock, guild roster, guild bank with its short logs, the guild's
+-- addon message channel) and any number of clients, each running its own
+-- copy of the addon with its own saved variables.
+
+local Mock = {}
+
+local floor = math.floor
+
+local unpack = unpack or table.unpack
+
+--------------------------------------------------------------------------------
+-- The world
+--------------------------------------------------------------------------------
+
+-- Item data the "server" knows: id = { name, quality, itemLevel, classID, subclassID, bindType }
+Mock.ITEMS = {
+	[2589] = { "Linen Cloth", 1, 5, 7, 5 },
+	[14047] = { "Runecloth", 1, 50, 7, 5 },
+	[13446] = { "Major Healing Potion", 1, 55, 0, 1 },
+	[13510] = { "Flask of the Titans", 1, 60, 0, 3 },
+	[7076] = { "Essence of Earth", 2, 55, 7, 10 },
+	[2934] = { "Ruined Leather Scraps", 0, 5, 7, 6 },
+	[12359] = { "Thorium Bar", 1, 50, 7, 7 },
+	[4306] = { "Silk Cloth", 1, 25, 7, 5 },
+	[16922] = { "Leggings of Transcendence", 4, 66, 4, 1, 1 }, -- binds when picked up
+	[14551] = { "Edgemaster's Handguards", 4, 62, 4, 4, 2 }, -- binds when equipped
+}
+
+local QUALITY_COLORS = { [0] = "ff9d9d9d", [1] = "ffffffff", [2] = "ff1eff00", [3] = "ff0070dd", [4] = "ffa335ee" }
+
+function Mock.Link(id)
+	local item = Mock.ITEMS[id]
+	return ("|c%s|Hitem:%d::::::::60:::::|h[%s]|h|r"):format(QUALITY_COLORS[item[2]], id, item[1])
+end
+
+function Mock.World(options)
+	options = options or {}
+	local world = {
+		time = options.time or 1763900000, -- server time
+		clock = 1000, -- GetTime
+		clients = {},
+		timers = {}, -- { at, func, client, seq }
+		seq = 0,
+		guild = "Vexed",
+		realmID = "6796",
+		roster = {
+			{ name = "Vedek Md", rank = 0, class = "PRIEST" },
+			{ name = "Armor Gurd", rank = 1, class = "WARRIOR" },
+			{ name = "Tank Smith", rank = 3, class = "PALADIN" },
+			{ name = "Mage Jones", rank = 4, class = "MAGE" },
+			{ name = "Sleepy Oak", rank = 2, class = "DRUID" },
+		},
+		logMax = options.logMax or 25,
+		-- A tab: name, viewable (false: nobody), maxRank (only ranks 0 to this
+		-- may see it), slots = { [slot] = { itemID, count } }.
+		tabs = options.tabs or { { name = "Mats", viewable = true }, { name = "Consumables", viewable = true },
+			{ name = "Officers", viewable = true } },
+		money = options.money or 0,
+		log = {}, -- [tab] = { entries }, newest last; [0] money
+		history = {}, -- [tab] = every entry ever, for checking
+		sent = 0, -- addon message parts sent
+		throttled = 0, -- parts the "server" refused for going over the allowance
+		messages = {}, -- { client, text } every part sent
+		latency = 0.05,
+		logDelay = 0.2,
+		uncached = {}, -- [id] = true: the client must ask the server for this item
+	}
+	for tab = 0, #world.tabs do
+		world.log[tab] = {}
+		world.history[tab] = {}
+	end
+
+	local function Schedule(at, func, client)
+		world.seq = world.seq + 1
+		world.timers[#world.timers + 1] = { at = at, func = func, client = client, seq = world.seq }
+	end
+	world.Schedule = Schedule
+
+	-- Moves the clocks forward, running timers and deliveries in order.
+	function world.Advance(seconds)
+		local target = world.clock + seconds
+		while true do
+			local best, index
+			for i, t in ipairs(world.timers) do
+				if t.at <= target and (not best or t.at < best.at or (t.at == best.at and t.seq < best.seq)) then
+					best, index = t, i
+				end
+			end
+			if not best then
+				break
+			end
+			table.remove(world.timers, index)
+			local step = best.at - world.clock
+			if step > 0 then
+				world.clock = world.clock + step
+				world.time = world.time + step
+			end
+			if not best.client or best.client.online then
+				best.func()
+			end
+		end
+		local step = target - world.clock
+		world.clock = target
+		world.time = world.time + step
+	end
+
+	-- A bank log line now. kind: deposit, withdraw, move (items); deposit,
+	-- withdraw, repair... (money, tab 0).
+	function world.Log(tab, kind, name, itemID, count, tab1, tab2)
+		local entry = { kind = kind, name = name, item = itemID, count = count, time = world.time, tab1 = tab1, tab2 = tab2 }
+		local log = world.log[tab]
+		log[#log + 1] = entry
+		while #log > world.logMax do
+			table.remove(log, 1)
+		end
+		local history = world.history[tab]
+		history[#history + 1] = entry
+		for _, client in pairs(world.clients) do
+			if client.online and client.bankOpen then
+				client.Fire(tab == 0 and "GUILDBANK_UPDATE_MONEY" or "GUILDBANKBAGSLOTS_CHANGED")
+			end
+		end
+		return entry
+	end
+
+	function world.Deposit(name, tab, itemID, count)
+		return world.Log(tab, "deposit", name, itemID, count)
+	end
+
+	function world.Withdraw(name, tab, itemID, count)
+		return world.Log(tab, "withdraw", name, itemID, count)
+	end
+
+	function world.Gold(name, kind, copper)
+		return world.Log(0, kind, name, nil, copper)
+	end
+
+	-- What is in the bank (no log line; Deposit and Withdraw are the log).
+	local function Changed(event)
+		for _, client in pairs(world.clients) do
+			if client.online and client.bankOpen then
+				client.Fire(event)
+			end
+		end
+	end
+	function world.Put(tab, slot, itemID, count)
+		local t = world.tabs[tab]
+		t.slots = t.slots or {}
+		t.slots[slot] = itemID and { itemID, count or 1 } or nil
+		Changed("GUILDBANKBAGSLOTS_CHANGED")
+	end
+	function world.SetMoney(copper)
+		world.money = copper
+		Changed("GUILDBANK_UPDATE_MONEY")
+	end
+
+	-- How long ago, the way the log says it.
+	function world.Ago(entry, at)
+		local hoursTotal = floor((at - entry.time) / 3600)
+		local daysTotal = floor(hoursTotal / 24)
+		local years = floor(daysTotal / 365)
+		local months = floor((daysTotal % 365) / 30)
+		local days = (daysTotal % 365) % 30
+		return years, months, days, hoursTotal % 24
+	end
+
+	function world.Send(client, prefix, text, channel)
+		world.sent = world.sent + 1
+		world.messages[#world.messages + 1] = { client = client, text = text }
+		local sender = client.senderName
+		Schedule(world.clock + world.latency, function()
+			for _, other in pairs(world.clients) do
+				if other.online and other.prefixes[prefix] and other.inGuild then
+					other.Fire("CHAT_MSG_ADDON", prefix, text, channel, sender, "", 0, 0, "", 0)
+				end
+			end
+		end)
+	end
+
+	return world
+end
+
+--------------------------------------------------------------------------------
+-- Widgets
+--------------------------------------------------------------------------------
+
+local function Noop() end
+
+-- Methods (capitalised, like the game's) that a test doesn't care about do
+-- nothing; lower-case keys are the addon's own fields.
+local function Object(methods)
+	return {
+		__index = function(_, key)
+			local m = methods[key]
+			if m then
+				return m
+			end
+			if type(key) == "string" and key:match("^%u") then
+				return Noop
+			end
+		end,
+	}
+end
+
+local function NewWidgets(client)
+	local W = {}
+	local regionMethods = {}
+	local meta = Object(regionMethods)
+
+	local function New(kind, parent, name)
+		local obj = setmetatable({ kind = kind, parent = parent, scripts = {}, events = {}, shown = true, points = {},
+			name = name }, meta)
+		return obj
+	end
+	W.New = New
+
+	function regionMethods.Show(self)
+		local was = self.shown
+		self.shown = true
+		if not was and self.scripts.OnShow then
+			self.scripts.OnShow(self)
+		end
+	end
+	function regionMethods.Hide(self)
+		local was = self.shown
+		self.shown = false
+		if was and self.scripts.OnHide then
+			self.scripts.OnHide(self)
+		end
+	end
+	function regionMethods.IsShown(self) return self.shown end
+	function regionMethods.IsVisible(self)
+		local f = self
+		while f do
+			if not f.shown then return false end
+			f = f.parent
+		end
+		return true
+	end
+	function regionMethods.SetShown(self, shown) if shown then self:Show() else self:Hide() end end
+	function regionMethods.GetParent(self) return self.parent end
+	function regionMethods.SetPoint(self, ...) self.points[#self.points + 1] = { ... } end
+	function regionMethods.ClearAllPoints(self) self.points = {} end
+	function regionMethods.GetPoint(self)
+		local p = self.points[1]
+		if p then return "CENTER", nil, "CENTER", 0, 0 end
+	end
+	function regionMethods.SetSize(self, w, h) self.width, self.height = w, h end
+	function regionMethods.SetWidth(self, w) self.width = w end
+	function regionMethods.SetHeight(self, h) self.height = h end
+	function regionMethods.GetWidth(self) return self.width or 0 end
+	function regionMethods.GetHeight(self) return self.height or 0 end
+	function regionMethods.SetText(self, text)
+		self.text = text ~= nil and tostring(text) or nil
+		if self.kind == "EditBox" and self.scripts.OnTextChanged then
+			self.scripts.OnTextChanged(self, false)
+		end
+	end
+	function regionMethods.GetText(self) return self.text end
+	function regionMethods.SetScript(self, script, func) self.scripts[script] = func end
+	function regionMethods.GetScript(self, script) return self.scripts[script] end
+	function regionMethods.HookScript(self, script, func)
+		local old = self.scripts[script]
+		self.scripts[script] = function(...)
+			if old then old(...) end
+			func(...)
+		end
+	end
+	function regionMethods.RegisterEvent(self, event)
+		self.events[event] = true
+		client.eventFrames[self] = true
+	end
+	function regionMethods.UnregisterEvent(self, event) self.events[event] = nil end
+	function regionMethods.CreateFontString(self) return New("FontString", self) end
+	function regionMethods.CreateTexture(self) return New("Texture", self) end
+	function regionMethods.SetTexture(self, texture) self.texture = texture end
+	function regionMethods.HasFocus(self) return client.focus == self end
+	function regionMethods.SetFocus(self) client.focus = self end
+	function regionMethods.ClearFocus(self) if client.focus == self then client.focus = nil end end
+	function regionMethods.Enable(self) self.disabled = false end
+	function regionMethods.Disable(self) self.disabled = true end
+	function regionMethods.IsEnabled(self) return not self.disabled end
+	function regionMethods.SetMinMaxValues(self, lo, hi) self.min, self.max = lo, hi end
+	function regionMethods.GetMinMaxValues(self) return self.min or 0, self.max or 0 end
+	function regionMethods.SetValue(self, value)
+		local old = self.value
+		self.value = value
+		if old ~= value and self.scripts.OnValueChanged then
+			self.scripts.OnValueChanged(self, value)
+		end
+	end
+	function regionMethods.GetValue(self) return self.value or 0 end
+	function regionMethods.LockHighlight(self) self.lit = true end
+	function regionMethods.UnlockHighlight(self) self.lit = false end
+	function regionMethods.StartMoving() end
+	function regionMethods.StopMovingOrSizing() end
+	-- Clicking a button as the player would.
+	function regionMethods.SetChecked(self, checked) self.checked = checked and true or false end
+	function regionMethods.GetChecked(self) return self.checked or false end
+	function regionMethods.Click(self, button)
+		if self.kind == "CheckButton" and not self.disabled then
+			self.checked = not self.checked -- the game ticks it before OnClick
+		end
+		if self.scripts.OnClick and not self.disabled then
+			self.scripts.OnClick(self, button or "LeftButton")
+		end
+	end
+
+	-- The tooltip remembers its lines.
+	-- Its left texts are also the globals NameTextLeftN, as in the game.
+	function W.Tooltip(name)
+		local tt = New("GameTooltip", nil, name)
+		tt.lines = {}
+		function tt.SetOwner(self, owner)
+			self.lines, self.owner, self.infoList, self.itemLink = {}, owner, nil, nil
+		end
+		function tt.GetOwner(self) return self.owner end
+		function tt.GetPrimaryTooltipInfo(self) return self.infoList and self.infoList[1] end
+		function tt.AddLine(self, text)
+			self.lines[#self.lines + 1] = text
+			local key = name .. "TextLeft" .. #self.lines
+			client.env[key] = client.env[key] or New("FontString", self)
+			client.env[key]:SetText(text)
+		end
+		function tt.NumLines(self) return #self.lines end
+		function tt.GetName() return name end
+		function tt.AddDoubleLine(self, a, b) self.lines[#self.lines + 1] = tostring(a) .. " " .. tostring(b) end
+		function tt.GetItem(self) return self.itemName, self.itemLink end
+		-- As the game does: the item's own lines, then the tooltip processor
+		-- (Forever, which also records the getter) or OnTooltipSetItem (TBC).
+		local function ShowItem(self, link, getter)
+			self.lines[#self.lines + 1] = link
+			local id = tonumber(link:match("item:(%d+)"))
+			if not id then return end
+			self.itemLink = link
+			if client.env.C_TooltipInfo then
+				self.infoList = { { getterName = getter } }
+				for _, func in ipairs(client.tooltipCalls) do
+					func(self, { id = id })
+				end
+			elseif self.scripts.OnTooltipSetItem then
+				self.scripts.OnTooltipSetItem(self)
+			end
+		end
+		function tt.SetHyperlink(self, link) ShowItem(self, link, "GetHyperlink") end
+		function tt.SetGuildBankItem(self, tab, slot)
+			local link = client.env.GetGuildBankItemLink(tab, slot)
+			if link then ShowItem(self, link, "GetGuildBankItem") end
+		end
+		return tt
+	end
+	return W
+end
+
+--------------------------------------------------------------------------------
+-- A client
+--------------------------------------------------------------------------------
+
+-- options: name ("Vedek Md"), guid, savedVariables, online (default true),
+-- strict (Sync errors are raised), toc.
+function Mock.Client(world, options)
+	options = options or {}
+	local client = {
+		world = world,
+		online = false,
+		inGuild = options.inGuild ~= false,
+		eventFrames = {},
+		printed = {},
+		prefixes = {},
+		bankOpen = false,
+		snapshots = {}, -- [tab] = { at, entries }: the logs the client was last sent
+		tokens = 10,
+		lastToken = world.clock,
+		popups = {},
+	}
+	local first, surname = options.name:match("^(%S+)%s*(.*)$")
+	client.first, client.surname = first, surname ~= "" and surname or nil
+	client.fullName = options.name
+	client.senderName = options.sender or (options.name .. "-CAMWOWUS2Realm7PvE")
+	client.guid = options.guid or ("Player-" .. world.realmID .. "-" .. string.format("%08X", #world.clients + 1))
+
+	local env = setmetatable({}, { __index = _G })
+	env._G = env
+	client.env = env
+	local W = NewWidgets(client)
+
+	function client.Fire(event, ...)
+		local frames = {}
+		for frame in pairs(client.eventFrames) do
+			if frame.events[event] then
+				frames[#frames + 1] = frame
+			end
+		end
+		for _, frame in ipairs(frames) do
+			local script = frame.scripts.OnEvent
+			if script then
+				script(frame, event, ...)
+			end
+		end
+	end
+
+	local function After(delay, func)
+		world.Schedule(world.clock + delay, func, client)
+	end
+
+	-- Timers.
+	env.C_Timer = {
+		After = After,
+		NewTimer = function(delay, func)
+			local handle = { cancelled = false }
+			function handle.Cancel(self) self.cancelled = true end
+			function handle.IsCancelled(self) return self.cancelled end
+			After(delay, function()
+				if not handle.cancelled then func(handle) end
+			end)
+			return handle
+		end,
+		NewTicker = function(delay, func)
+			local handle = { cancelled = false }
+			function handle.Cancel(self) self.cancelled = true end
+			local function Tick()
+				if handle.cancelled then return end
+				func(handle)
+				if not handle.cancelled then After(delay, Tick) end
+			end
+			After(delay, Tick)
+			return handle
+		end,
+	}
+	env.GetTime = function() return world.clock end
+	env.GetServerTime = function() return floor(world.time) end
+	env.time = function(t) if t then return os.time(t) end return floor(world.time) end
+	env.date = function(fmt, t) return os.date(fmt, t or floor(world.time)) end
+	env.C_DateAndTime = {
+		GetSecondsUntilWeeklyReset = function()
+			-- Weekly reset on Tuesdays 15:00 UTC (1763478000 is a Tuesday 15:00).
+			local base = 1763478000
+			local week = 7 * 86400
+			local since = (floor(world.time) - base) % week
+			return week - since
+		end,
+	}
+
+	-- Frames.
+	env.CreateFrame = function(kind, name, parent, template)
+		local f = W.New(kind, parent, name)
+		if name then env[name] = f end
+		if template == "UIPanelCloseButton" then
+			f.scripts.OnClick = function(self) env.HideUIPanel(self:GetParent()) end
+		end
+		return f
+	end
+	-- Like the game's: refuses addon code in combat.
+	client.combat = false
+	env.InCombatLockdown = function() return client.combat end
+	env.HideUIPanel = function(frame)
+		if frame and frame:IsShown() and not client.combat then
+			frame:Hide()
+		end
+	end
+	env.UIParent = W.New("Frame")
+	-- The game's options: the panels added under AddOns.
+	client.optionPanels = {}
+	env.Settings = {
+		RegisterCanvasLayoutCategory = function(panel, name)
+			client.optionPanels[name] = panel
+			return { GetID = function() return name end }
+		end,
+		RegisterAddOnCategory = function() end,
+	}
+	-- A 140 x 140 minimap centred at (700, 400); the cursor is client.cursor.
+	env.Minimap = W.New("Frame", env.UIParent, "Minimap")
+	env.Minimap:SetSize(140, 140)
+	function env.Minimap.GetCenter() return 700, 400 end
+	function env.Minimap.GetEffectiveScale() return 1 end
+	client.cursor = { 0, 0 }
+	env.GetCursorPosition = function() return client.cursor[1], client.cursor[2] end
+	-- The .toc's "## Field: value" lines, read when the addon loads.
+	client.meta = {}
+	env.C_AddOns = { GetAddOnMetadata = function(_, field) return client.meta[field] end }
+	env.GameTooltip = W.Tooltip("GameTooltip")
+	env.ItemRefTooltip = W.Tooltip("ItemRefTooltip")
+	env.ITEM_SOULBOUND, env.ITEM_BIND_ON_PICKUP, env.ITEM_BIND_ON_EQUIP = "Soulbound", "Binds when picked up",
+		"Binds when equipped"
+	env.DEFAULT_CHAT_FRAME = { AddMessage = function(_, text) client.printed[#client.printed + 1] = text end }
+	env.UISpecialFrames = {}
+	env.StaticPopupDialogs = {}
+	env.StaticPopup_Show = function(which, text, _, data)
+		client.popups[#client.popups + 1] = { which = which, text = text, data = data }
+	end
+	env.YES, env.NO = "Yes", "No"
+	env.SlashCmdList = {}
+	env.hooksecurefunc = function(a, b, c)
+		local tbl, name, func = a, b, c
+		if type(a) == "string" then
+			tbl, name, func = env, a, b
+		end
+		local old = tbl[name]
+		tbl[name] = function(...)
+			local r = { old(...) }
+			func(...)
+			return unpack(r)
+		end
+	end
+	env.GetCurrentKeyBoardFocus = function() return client.focus end
+	-- client.chatOpen: a chat box is open (the game's active chat window).
+	-- Forever has ChatFrameUtil; TBC's old names are ChatEdit_*.
+	local function InsertLink() return false end
+	local function ActiveChat() return client.chatOpen end
+	if options.classic then
+		env.ChatEdit_InsertLink, env.ChatEdit_GetActiveWindow = InsertLink, ActiveChat
+	else
+		env.ChatFrameUtil = { InsertLink = InsertLink, GetActiveWindow = ActiveChat }
+	end
+	env.IsModifiedClick = function() return client.shift or false end
+	env.wipe = function(t) for k in pairs(t) do t[k] = nil end return t end
+	env.tinsert = table.insert
+	-- The game's own drops the minus sign (seen on TBC Anniversary, 2026-11-24:
+	-- -62 points showed as "62").
+	env.BreakUpLargeNumbers = function(n)
+		local text, out = tostring(math.abs(n))
+		repeat
+			text, out = text:gsub("^(%d+)(%d%d%d)", "%1,%2")
+		until out == 0
+		return text
+	end
+	env.RAID_CLASS_COLORS = {
+		PRIEST = { r = 1, g = 1, b = 1 }, WARRIOR = { r = 0.78, g = 0.61, b = 0.43 },
+		PALADIN = { r = 0.96, g = 0.55, b = 0.73 }, MAGE = { r = 0.25, g = 0.78, b = 0.92 },
+		DRUID = { r = 1, g = 0.49, b = 0.04 },
+	}
+	env.Enum = {
+		PlayerInteractionType = { GuildBanker = 10 }, TooltipDataType = { Item = 0 },
+		TooltipDataLineType = { None = 0, ItemBinding = 20, ItemName = 22 },
+		TooltipDataItemBinding = { Quest = 0, Soulbound = 3, BindOnPickup = 6, BindOnEquip = 7, BindOnUse = 8 },
+	}
+	client.tooltipCalls = {}
+	-- classic: TBC Anniversary's tooltips, hooked through OnTooltipSetItem.
+	env.C_TooltipInfo = not options.classic and {} or nil
+	env.TooltipDataProcessor = {
+		AddTooltipPostCall = function(kind, func) client.tooltipCalls[#client.tooltipCalls + 1] = func end,
+	}
+	env.PlaySound = function() end
+	env.SOUNDKIT = {}
+	env.MAX_GUILDBANK_TABS = 8
+
+	-- The player and the guild.
+	env.UnitName = function(unit)
+		if unit == "player" then return client.first, client.surname end
+	end
+	env.UnitGUID = function(unit)
+		if unit == "player" then return client.guid end
+	end
+	env.GetNormalizedRealmName = function() return "" end
+	env.IsInGuild = function() return client.inGuild end
+	local function MyRank()
+		for _, m in ipairs(world.roster) do
+			if m.name == client.fullName then return m.rank end
+		end
+		return 4
+	end
+	env.GetGuildInfo = function(unit)
+		if unit == "player" and client.inGuild then
+			return world.guild, "Rank", MyRank()
+		end
+	end
+	client.rosterLoaded = false
+	env.C_GuildInfo = {
+		GuildRoster = function()
+			After(0.3, function()
+				client.rosterLoaded = true
+				client.Fire("GUILD_ROSTER_UPDATE", false)
+			end)
+		end,
+	}
+	env.GetNumGuildMembers = function()
+		if not client.rosterLoaded then return 0, 0 end
+		return #world.roster, #world.roster
+	end
+	env.GetGuildRosterInfo = function(i)
+		local m = world.roster[i]
+		if not m or not client.rosterLoaded then return nil end
+		local online = false
+		for _, c in pairs(world.clients) do
+			if c.fullName == m.name and c.online then online = true end
+		end
+		return m.name .. "-CAMWOWUS2Realm7PvE", "Rank", m.rank, 60, m.class, "Orgrimmar", "", "", online, 0, m.class
+	end
+
+	-- Addon messages, with the game's allowance of about ten, then one a second.
+	env.C_ChatInfo = {
+		RegisterAddonMessagePrefix = function(prefix) client.prefixes[prefix] = true return true end,
+		InChatMessagingLockdown = function() return client.lockdown or false end,
+		SendAddonMessage = function(prefix, text, channel)
+			assert(type(text) == "string" and #text <= 255, "addon message too long: " .. #text)
+			assert(channel == "GUILD", "unexpected channel " .. tostring(channel))
+			if client.lockdown then return 11 end
+			if not client.inGuild then return 10 end
+			client.tokens = math.min(10, client.tokens + (world.clock - client.lastToken))
+			client.lastToken = world.clock
+			if client.tokens < 1 then
+				world.throttled = world.throttled + 1
+				return 3
+			end
+			client.tokens = client.tokens - 1
+			world.Send(client, prefix, text, channel)
+			return 0
+		end,
+	}
+
+	-- Items.
+	client.itemRequests = 0
+	local known = {}
+	local function ItemInfo(id)
+		local item = Mock.ITEMS[id]
+		if not item then return nil end
+		if world.uncached[id] and not known[id] then
+			client.itemRequests = client.itemRequests + 1
+			After(0.1, function()
+				known[id] = true
+				client.Fire("GET_ITEM_INFO_RECEIVED", id, true)
+			end)
+			return nil
+		end
+		return item[1], Mock.Link(id), item[2], item[3], 1, "Type", "Sub", 20, "", 134400, 10, item[4], item[5], item[6] or 0
+	end
+	env.C_Item = {
+		GetItemInfo = ItemInfo,
+		GetItemInfoInstant = function(id)
+			local item = Mock.ITEMS[id]
+			if item then return id, "Type", "Sub", "", 134400 + id, item[4], item[5] end
+		end,
+		RequestLoadItemDataByID = function(id) ItemInfo(id) end,
+	}
+
+	-- The guild bank.
+	env.GetNumGuildBankTabs = function() return #world.tabs end
+	local function CanView(tab)
+		local t = world.tabs[tab]
+		return t and t.viewable ~= false and (not t.maxRank or MyRank() <= t.maxRank) or false
+	end
+	env.GetGuildBankTabInfo = function(tab)
+		local t = world.tabs[tab]
+		if t then return t.name, t.icon or 133784, CanView(tab), true, 0, 0, false end
+	end
+	-- A tab's items come after QueryGuildBankTab (and then stay current).
+	client.tabQueries = {}
+	client.tabData = {}
+	env.QueryGuildBankTab = function(tab)
+		client.tabQueries[#client.tabQueries + 1] = tab
+		if client.bankSilent then return end
+		After(world.logDelay, function()
+			if not client.bankOpen or not CanView(tab) then return end
+			client.tabData[tab] = true
+			client.Fire("GUILDBANKBAGSLOTS_CHANGED")
+		end)
+	end
+	local function Slot(tab, slot)
+		local t = world.tabs[tab]
+		if not t or not client.tabData[tab] or not CanView(tab) then return nil end
+		return t.slots and t.slots[slot]
+	end
+	env.GetGuildBankItemLink = function(tab, slot)
+		local item = Slot(tab, slot)
+		return item and Mock.Link(item[1])
+	end
+	env.GetGuildBankItemInfo = function(tab, slot)
+		local item = Slot(tab, slot)
+		if item then return 134400 + item[1], item[2], false, false, Mock.ITEMS[item[1]][2] end
+	end
+	env.GetGuildBankMoney = function() return client.bankOpen and world.money or 0 end
+	env.GetCurrentGuildBankTab = function() return client.currentTab or 1 end
+	client.queries = {}
+	env.QueryGuildBankLog = function(tab)
+		client.queries[#client.queries + 1] = tab
+		if client.bankSilent then return end
+		After(world.logDelay, function()
+			if not client.bankOpen then return end
+			local stored = tab == env.MAX_GUILDBANK_TABS + 1 and 0 or tab
+			local entries = {}
+			for i, e in ipairs(world.log[stored] or {}) do entries[i] = e end
+			client.snapshots[stored] = { at = world.time, entries = entries }
+			client.Fire("GUILDBANKLOG_UPDATE")
+			-- The game looks up the names it didn't have; they come a little
+			-- later (never, without client.nameDelay).
+			if client.unknownNames and client.nameDelay then
+				After(client.nameDelay, function() client.unknownNames = nil end)
+			end
+		end)
+	end
+	-- A name the client doesn't know yet comes back as nil, as on a fresh login.
+	local function Name(name)
+		if client.unknownNames and client.unknownNames[name] then return nil end
+		return name
+	end
+	local function Snapshot(tab)
+		return client.snapshots[tab] or { at = world.time, entries = {} }
+	end
+	env.GetNumGuildBankTransactions = function(tab) return #Snapshot(tab).entries end
+	env.GetGuildBankTransaction = function(tab, i)
+		local snap = Snapshot(tab)
+		local e = snap.entries[i]
+		if not e then return nil end
+		local y, m, d, h = world.Ago(e, snap.at)
+		return e.kind, Name(e.name), Mock.Link(e.item), e.count, e.tab1, e.tab2, y, m, d, h
+	end
+	env.GetNumGuildBankMoneyTransactions = function() return #Snapshot(0).entries end
+	env.GetGuildBankMoneyTransaction = function(i)
+		local snap = Snapshot(0)
+		local e = snap.entries[i]
+		if not e then return nil end
+		local y, m, d, h = world.Ago(e, snap.at)
+		return e.kind, Name(e.name), e.count, y, m, d, h
+	end
+
+	function client.OpenBank()
+		client.bankOpen = true
+		env.GuildBankFrame = env.GuildBankFrame or W.New("Frame", nil, "GuildBankFrame")
+		client.Fire("PLAYER_INTERACTION_MANAGER_FRAME_SHOW", 10)
+	end
+	function client.CloseBank()
+		client.bankOpen = false
+		client.Fire("PLAYER_INTERACTION_MANAGER_FRAME_HIDE", 10)
+	end
+
+	function client.Slash(text)
+		env.SlashCmdList.GUILDDONOR(text)
+	end
+
+	function client.Printed(text)
+		for _, line in ipairs(client.printed) do
+			if line:find(text, 1, true) then return line end
+		end
+	end
+
+	-- Loads the addon's files in .toc order.
+	function client.Load(dir)
+		env.GuildDonorDB = options.savedVariables
+		local ns = {}
+		local toc = assert(io.open(dir .. "/GuildDonor.toc", "r"))
+		for line in toc:lines() do
+			local field, value = line:match("^##%s*([%w%-]+):%s*(.-)%s*$")
+			if field then
+				client.meta[field] = value
+			end
+			local file = line:match("^([%w_]+%.lua)%s*$")
+			if file then
+				local chunk = assert(loadfile(dir .. "/" .. file))
+				setfenv(chunk, env)
+				chunk("GuildDonor", ns)
+			end
+		end
+		toc:close()
+		ns.strict = options.strict ~= false
+		client.ns = ns
+		return ns
+	end
+
+	-- Logs in: loads the addon and fires the login events.
+	function client.Login(dir)
+		client.online = true
+		world.clients[#world.clients + 1] = client
+		local ns = client.Load(dir or "GuildDonor")
+		client.Fire("ADDON_LOADED", "GuildDonor")
+		client.Fire("PLAYER_LOGIN")
+		client.Fire("PLAYER_ENTERING_WORLD", true, false)
+		return ns
+	end
+
+	-- Logs out: the saved variables are what the addon left in GuildDonorDB.
+	function client.Logout()
+		client.online = false
+		client.bankOpen = false
+		for i, c in ipairs(world.clients) do
+			if c == client then table.remove(world.clients, i) break end
+		end
+		return env.GuildDonorDB
+	end
+
+	return client
+end
+
+return Mock
