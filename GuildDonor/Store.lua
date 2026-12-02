@@ -8,7 +8,8 @@ local U = ns.U
 --     name = guild name,
 --     log = { [tab] = { event, ... } }, -- tab 0 is the money log, 1-8 the item tabs; oldest first
 --     officer = { [id] = record },        -- officer actions and settings (Officer.lua)
---     seq = n,                            -- counter for this character's officer record IDs
+--     held = { [id] = record },           -- items members hold for the guild, and requests (Held.lua)
+--     seq = n,                            -- counter for this character's record IDs (officer and held)
 --   }
 --   items[itemID] = { c = classID, s = subclassID, l = itemLevel, q = quality, n = name }
 --   nodes[character GUID] = node ID (names this client in sync messages)
@@ -117,11 +118,12 @@ function S.Guild()
 	end
 	local g = ns.db.guilds[key]
 	if not g then
-		g = { name = name, log = {}, officer = {}, seq = 0 }
+		g = { name = name, log = {}, officer = {}, held = {}, seq = 0 }
 		ns.db.guilds[key] = g
 	end
 	g.log = g.log or {}
 	g.officer = g.officer or {}
+	g.held = g.held or {}
 	if ns.guild ~= g then
 		ns.guild, ns.guildKey = g, key
 		S.Changed(g)

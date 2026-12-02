@@ -7,8 +7,8 @@ local Store = ns.Store
 -- Messages (all to the guild channel, so everyone listening learns from
 -- every answer):
 --   H  hello: protocol, node, event count and hash, officer record count
---      and hash, officer flag. Sent after login, every 15 minutes, and a
---      little after a sync round changed something.
+--      and hash, officer flag, held record count and hash. Sent after login,
+--      every 15 minutes, and a little after a sync round changed something.
 --   S  summary, for one node: the sender's count and hash per day. Sent to
 --      a hello whose totals differ from ours; one client answers for all
 --      that would say the same.
@@ -17,6 +17,8 @@ local Store = ns.Store
 --      lines just read from the bank.
 --   O  officer records: new ones, or (from officers only) all of them when
 --      a hello shows a different set.
+--   P  held records (Held.lua): new ones; all of them from an officer, or
+--      their own from anyone else, when a hello shows a different set.
 --   V, B, Q  what is in the guild bank (Bank.lua).
 -- A summary's receiver compares day by day: days where it holds more go
 -- out as E, days where the other side holds more are asked for with R.
@@ -30,6 +32,7 @@ Sy.PROTO = 1
 local HELLO_EVERY = 900
 local HELLO_JITTER = 120
 local ANSWER_GAP = 60 -- answer one node's hello at most this often
+local HELD_ANSWER_GAP = 30 -- say hello in answer to a different set of held records at most this often
 local DAY_GAP = 30 -- send one day's history at most this often
 local SETTLE_TIME = 1800 -- don't trade the same day with the same node twice in this long
 -- A day goes out as one message (Comm cuts it into parts): merged in
@@ -56,6 +59,11 @@ local soonTimer
 local newerSeen = false
 local outgoing = {} -- new officer records waiting to go out
 local outgoingTimer
+local heldOutgoing = {} -- new held records waiting to go out
+local heldOutgoingTimer
+local heldTimer -- sending our held records to a hello that differs
+local heldSettled = {} -- [node] = { pair, at }: held records last sent for this pair of sets
+local heldAnswered = {} -- [node] = { pair, at }: hello last said in answer for this pair of sets
 
 local function Enabled()
 	return ns.db and ns.db.options.sync and ns.guild ~= nil and IsInGuild()
@@ -73,6 +81,15 @@ end
 function Sy.OfficerDigest(g)
 	local n, h = 0, 0
 	for id in pairs(g.officer) do
+		n = n + 1
+		h = (h + U.Hash(id)) % U.MOD
+	end
+	return n, h
+end
+
+function Sy.HeldDigest(g)
+	local n, h = 0, 0
+	for id in pairs(g.held or {}) do
 		n = n + 1
 		h = (h + U.Hash(id)) % U.MOD
 	end
@@ -174,7 +191,8 @@ function Sy.DecodeEvents(body)
 	return byTab
 end
 
--- Officer records as "key=value~key=value"; numbers are written "#<number>".
+-- Officer and held records as "key=value~key=value"; numbers are written
+-- "#<number>".
 function Sy.EncodeRecord(rec)
 	local parts = {}
 	for key, value in pairs(rec) do
@@ -190,7 +208,7 @@ function Sy.EncodeRecord(rec)
 	return concat(parts, "~")
 end
 
-function Sy.DecodeRecord(text)
+function Sy.DecodeRecord(text, Valid)
 	local rec = {}
 	for _, pair in ipairs(U.Split(text, "~")) do
 		local key, value = pair:match("^(%a+)=(.*)$")
@@ -202,7 +220,7 @@ function Sy.DecodeRecord(text)
 			end
 		end
 	end
-	if ns.Officer.Valid(rec) then
+	if (Valid or ns.Officer.Valid)(rec) then
 		return rec
 	end
 end
@@ -218,10 +236,25 @@ function Sy.Hello()
 	local g = ns.guild
 	local d = Store.Digest(g)
 	local on, oh = Sy.OfficerDigest(g)
+	local hn, hh = Sy.HeldDigest(g)
 	lastHello = GetTime()
-	ns.Comm.Send(("H%d,%s,%s,%s,%s,%s,%d"):format(Sy.PROTO, Store.Node(), To36(d.n), To36(d.h), To36(on), To36(oh),
-		ns.Officer.PlayerIsOfficer(g) and 1 or 0))
+	ns.Comm.Send(("H%d,%s,%s,%s,%s,%s,%d,%s,%s"):format(Sy.PROTO, Store.Node(), To36(d.n), To36(d.h), To36(on),
+		To36(oh), ns.Officer.PlayerIsOfficer(g) and 1 or 0, To36(hn), To36(hh)))
 	ns.Bank.SendStamps()
+end
+
+-- A hello in answer to one whose held records differ from ours: a guild
+-- mate sends their own held records once they see ours differ, and the one
+-- whose hello this answers may have just logged in with records we lack.
+local answerTimer
+function Sy.AnswerHello()
+	if answerTimer or GetTime() - lastHello < HELD_ANSWER_GAP then
+		return
+	end
+	answerTimer = After(Random(1, 4), function()
+		answerTimer = nil
+		Sy.Hello()
+	end)
 end
 
 -- A hello a little later, once a sync round has settled, so whoever still
@@ -293,17 +326,19 @@ function Sy.Announce(byTab)
 	Sy.SendEvents(byTab)
 end
 
-local function SendRecords(records, all)
+-- mode: 0 new records, 1 all of them (officers), 2 the sender's own (held
+-- records only).
+local function SendRecords(records, mode, held)
 	local g = ns.guild
-	local on, oh = Sy.OfficerDigest(g)
-	local head = "O" .. To36(on) .. "," .. To36(oh) .. "," .. (all and 1 or 0) .. ","
+	local on, oh = (held and Sy.HeldDigest or Sy.OfficerDigest)(g)
+	local head = (held and "P" or "O") .. To36(on) .. "," .. To36(oh) .. "," .. (mode or 0) .. ","
 	for first = 1, #records, RECORDS_PER_MESSAGE do
 		local encoded = {}
 		for i = first, math.min(#records, first + RECORDS_PER_MESSAGE - 1) do
 			encoded[#encoded + 1] = Sy.EncodeRecord(records[i])
 		end
 		local last = first + RECORDS_PER_MESSAGE > #records
-		ns.Comm.Send(head .. (last and 1 or 0) .. "|" .. concat(encoded, ";"), all)
+		ns.Comm.Send(head .. (last and 1 or 0) .. "|" .. concat(encoded, ";"), (mode or 0) ~= 0)
 	end
 end
 
@@ -319,7 +354,7 @@ function Sy.SendOfficerAll()
 		return
 	end
 	sort(records, function(a, b) return a.id < b.id end)
-	SendRecords(records, true)
+	SendRecords(records, 1)
 end
 
 function Sy.ScheduleOfficerAll()
@@ -343,7 +378,67 @@ ns.On("OFFICER_ADDED", function(g, rec)
 			local records = outgoing
 			outgoing = {}
 			if Enabled() then
-				SendRecords(records, false)
+				SendRecords(records, 0)
+			end
+		end)
+	end
+end)
+
+-- Held records: an officer sends all of them, anyone else their own (a
+-- guild mate takes records only from their author or an officer).
+function Sy.SendHeldAll()
+	local g = ns.guild
+	if not Enabled() then
+		return
+	end
+	local officer = ns.Officer.PlayerIsOfficer(g)
+	local me = ns.Held.Me(g)
+	local records = {}
+	for _, rec in pairs(g.held) do
+		if officer or ns.Held.Canon(g, rec.a) == me then
+			records[#records + 1] = rec
+		end
+	end
+	if #records == 0 then
+		return
+	end
+	sort(records, function(a, b) return a.id < b.id end)
+	SendRecords(records, officer and 1 or 2, true)
+end
+
+-- A hello (or a full set) shows a different set of held records: ours go
+-- out a little later, unless the same two sets were already settled.
+function Sy.ScheduleHeld(node, theirs)
+	local g = ns.guild
+	local mine = ("%d:%d"):format(Sy.HeldDigest(g))
+	local pair = theirs .. "|" .. mine
+	local before = heldSettled[node]
+	local now = GetTime()
+	if before and before.pair == pair and now - before.at < SETTLE_TIME then
+		return
+	end
+	heldSettled[node] = { pair = pair, at = now }
+	if heldTimer then
+		return
+	end
+	heldTimer = After(Random(2, 6), function()
+		heldTimer = nil
+		Sy.SendHeldAll()
+	end)
+end
+
+ns.On("HELD_ADDED", function(g, rec)
+	if g ~= ns.guild then
+		return
+	end
+	heldOutgoing[#heldOutgoing + 1] = rec
+	if not heldOutgoingTimer then
+		heldOutgoingTimer = After(0.5, function()
+			heldOutgoingTimer = nil
+			local records = heldOutgoing
+			heldOutgoing = {}
+			if Enabled() then
+				SendRecords(records, 0, true)
 			end
 		end)
 	end
@@ -386,6 +481,26 @@ function handlers.H(body, sender)
 	local myOn, myOh = Sy.OfficerDigest(g)
 	if (on ~= myOn or oh ~= myOh) and ns.Officer.PlayerIsOfficer(g) and myOn > 0 then
 		Sy.ScheduleOfficerAll()
+	end
+	-- (Older versions keep no held records and leave these out.)
+	local hn, hh = From36(f[8]), From36(f[9])
+	if hn and hh then
+		local myHn, myHh = Sy.HeldDigest(g)
+		if hn ~= myHn or hh ~= myHh then
+			if myHn > 0 then
+				Sy.ScheduleHeld(node, hn .. ":" .. hh)
+			end
+			-- They hold records: our hello lets them see we differ and send
+			-- theirs (once per pair of sets, as some may be records they
+			-- can't pass on).
+			local pair = hn .. ":" .. hh .. "|" .. myHn .. ":" .. myHh
+			local before = heldAnswered[node]
+			local now = GetTime()
+			if hn > 0 and not (before and before.pair == pair and now - before.at < SETTLE_TIME) then
+				heldAnswered[node] = { pair = pair, at = now }
+				Sy.AnswerHello()
+			end
+		end
 	end
 	ns.Fire("PEERS")
 end
@@ -524,6 +639,46 @@ function handlers.O(body, sender)
 	end
 end
 
+function handlers.P(body, sender)
+	local head, rest = body:match("^([^|]*)|(.*)$")
+	if not head then
+		return
+	end
+	local f = U.Split(head, ",")
+	local hn, hh, mode, last = From36(f[1]), From36(f[2]), f[3], f[4] == "1"
+	local g = ns.guild
+	if mode == "1" and heldTimer and ns.Officer.PlayerIsOfficer(g) then
+		local myHn, myHh = Sy.HeldDigest(g)
+		if myHn == hn and myHh == hh then
+			-- Another officer is sending what we would.
+			heldTimer:Cancel()
+			heldTimer = nil
+		end
+	end
+	local records = {}
+	for _, text in ipairs(U.Split(rest, ";")) do
+		local rec = Sy.DecodeRecord(text, ns.Held.Valid)
+		if rec then
+			records[#records + 1] = rec
+		end
+	end
+	local added = ns.Held.Receive(g, records, sender)
+	if added > 0 then
+		ns.Debug("%d new held records from %s", added, tostring(sender))
+	end
+	if mode ~= "0" and last and hn and hh then
+		-- We hold all they would send now; if we still differ, they may lack ours.
+		local myHn, myHh = Sy.HeldDigest(g)
+		if (myHn ~= hn or myHh ~= hh) and myHn > 0 then
+			for node, peer in pairs(peers) do
+				if peer.name == sender then
+					Sy.ScheduleHeld(node, hn .. ":" .. hh)
+				end
+			end
+		end
+	end
+end
+
 function Sy.Handle(text, sender)
 	if not Enabled() then
 		return
@@ -579,4 +734,6 @@ function Sy.Reset()
 	wipe(answered)
 	wipe(sentDay)
 	wipe(settled)
+	wipe(heldSettled)
+	wipe(heldAnswered)
 end

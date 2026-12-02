@@ -411,6 +411,10 @@ local queue = {}
 local waiting -- the tab we asked for
 local waitTimer, changeTimer
 local changed = {} -- [tab] = true: read with new contents, to send
+-- The game has sent tab contents since the bank opened: the tab the bank
+-- window shows, which the window asks for itself. (On Forever, asking
+-- again for that tab gets no answer.)
+local slotsSent = false
 
 local function ReadMoney(g)
 	local copper = GetGuildBankMoney and GetGuildBankMoney()
@@ -476,10 +480,17 @@ local function Next()
 		waitTimer:Cancel()
 	end
 	waitTimer = C_Timer.NewTimer(WAIT, function()
-		-- No answer: leave this tab as it was rather than read it empty.
 		waitTimer = nil
-		ns.Debug("no answer for bank tab %s", tostring(waiting))
+		local tab = waiting
 		waiting = nil
+		local current = GetCurrentGuildBankTab and GetCurrentGuildBankTab()
+		if tab == current and slotsSent and ns.guild then
+			-- The tab on show, which the game already sent: read as it stands.
+			ReadTab(ns.guild, tab)
+		else
+			-- No answer: leave this tab as it was rather than read it empty.
+			ns.Debug("no answer for bank tab %s", tostring(tab))
+		end
 		Next()
 	end)
 end
@@ -528,6 +539,7 @@ end
 
 function Bank.Closed()
 	open = false
+	slotsSent = false
 	if changeTimer then
 		changeTimer:Cancel()
 		changeTimer = nil
@@ -565,6 +577,8 @@ end
 -- GUILDBANKBAGSLOTS_CHANGED: true when it was the answer to our request
 -- (then it isn't a deposit or withdrawal).
 function Bank.SlotsChanged()
+	-- (Before Bank.Opened too: the window's own request is answered first.)
+	slotsSent = true
 	if not open then
 		return false
 	end

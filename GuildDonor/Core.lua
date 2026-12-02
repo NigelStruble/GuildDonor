@@ -190,6 +190,8 @@ function commands.help()
 	U.Print(L["/donor status - what Guild Donor holds and who it shares with"])
 	U.Print(L["/donor sync - compare records with guild mates now"])
 	U.Print(L["/donor bank - what is in the guild bank"])
+	U.Print(L["/donor held - items guild mates hold for the guild, and requests for them"])
+	U.Print(L["/donor hold <item> [count] [note] - hold an item from your bags for the guild; /donor unhold <item> stops"])
 	U.Print(L["/donor settings - the settings page"])
 	U.Print(L["/donor tooltip | notify | share | minimap | debug - turn an option on or off"])
 	U.Print(L["Officers: /donor adjust <name> <points> [reason], credit <name> <gold or count item> [reason], value <item> <points|clear>, wanted <item> <multiplier> [goal] | off, season [name], exclude | include | resetpoints <name>, set gold|withdraw|repair|tiers <value>, prices"])
@@ -220,6 +222,15 @@ function commands.status()
 		U.Plural(count, L["officer record"], L["officer records"]), mates)
 	U.Print(L["Officer ranks: 0-%d. You are %s."], ns.Officer.Settings(g).rank,
 		ns.Officer.PlayerIsOfficer(g) and L["an officer"] or L["not an officer"])
+	local held = ns.Held.State(g)
+	local open = 0
+	for _, a in ipairs(held.askList) do
+		if a.open then
+			open = open + 1
+		end
+	end
+	U.Print(L["Held for the guild: %s, %s (%d waiting on you)."], U.Plural(#held.list, L["listing"], L["listings"]),
+		U.Plural(open, L["open request"], L["open requests"]), #ns.Held.Waiting(g))
 	if ns.Comm.Pending() > 0 then
 		U.Print(L["%d message parts waiting to go out."], ns.Comm.Pending())
 	end
@@ -327,6 +338,33 @@ function commands.wanted(args)
 	local mult, goal = rest:match("([%d%.]+)%s*(%d*)")
 	mult = tonumber(mult) or 2
 	ns.Officer.Set("want:" .. id, mult .. "," .. (goal or ""))
+end
+
+function commands.held()
+	ns.UI.Show("held")
+end
+
+-- "/donor hold [Item] 2 for raid night": the item, then a count and a note.
+function commands.hold(args)
+	if not Guild() then return end
+	local id = U.ParseItem(args)
+	if not id then
+		U.Print(L["Usage: /donor hold <item link> [count] [note]"])
+		return
+	end
+	local rest = args:gsub("|c.-|r", ""):gsub("item:[%d:%-]+", ""):gsub("^%s+", ""):gsub("%s+$", "")
+	local count, note = rest:match("^(%d+)%s*(.*)$")
+	ns.Held.List(id, tonumber(count) or 1, count and note or rest)
+end
+
+function commands.unhold(args)
+	if not Guild() then return end
+	local id = U.ParseItem(args)
+	if not id then
+		U.Print(L["Usage: /donor unhold <item link>"])
+		return
+	end
+	ns.Held.List(id, 0)
 end
 
 function commands.season(args)

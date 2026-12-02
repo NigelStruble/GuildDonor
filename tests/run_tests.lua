@@ -1559,6 +1559,58 @@ test("guild mates get the bank's contents; a tab their rank can't see is never k
 	check(ans.Bank.Data(ans.guild).tabs[3], "rank 1 keeps tab 3")
 end)
 
+test("the tab the bank window shows is read even when the game won't send it twice (Forever)", function()
+	for _, count in ipairs({ 1, 3 }) do
+		local label = count .. " tabs: "
+		local tabs = {}
+		for i = 1, count do
+			tabs[i] = { name = "Tab " .. i, viewable = true }
+		end
+		local world = Mock.World({ tabs = tabs })
+		world.Put(1, 1, RUNECLOTH, 20)
+		world.Put(1, 2, LINEN, 5)
+		if count > 1 then
+			world.Put(2, 1, FLASK, 2)
+		end
+		local vedek, vns = Join(world, VEDEK)
+		vedek.answerOnce = true
+		Read(world, vedek)
+		local b = vns.Bank.Data(vns.guild)
+		local first = b.tabs[1]
+		equal(first and first.s[1] and first.s[1].k, RUNECLOTH, label .. "the tab on show is read")
+		equal(first and first.s[2] and first.s[2].c, 5, label .. "all of it")
+		if count > 1 then
+			equal(b.tabs[2] and b.tabs[2].s[1] and b.tabs[2].s[1].k, FLASK, label .. "the other tabs as before")
+		end
+		-- Opened again later: the tab is still read, not left as it was.
+		world.Put(1, 3, SILK, 4)
+		world.Advance(60)
+		if count > 1 then
+			-- Another tab the game doesn't send this time, and hasn't loaded.
+			vedek.silentTabs = { [2] = true }
+			vedek.tabData[2] = nil
+		end
+		Read(world, vedek)
+		vedek.silentTabs = nil
+		first = vns.Bank.Data(vns.guild).tabs[1]
+		equal(first and first.s[3] and first.s[3].k, SILK, label .. "and read again next time")
+		if count > 1 then
+			local second = vns.Bank.Data(vns.guild).tabs[2]
+			equal(second and second.s[1] and second.s[1].k, FLASK, label .. "a tab not on show that doesn't come stays as it was")
+		end
+	end
+	-- A tab the game never sent at all (not loaded) is left as it was, not read empty.
+	local world = Mock.World()
+	world.Put(1, 1, RUNECLOTH, 20)
+	local vedek, vns = Join(world, VEDEK)
+	Read(world, vedek)
+	vedek.bankSilent = true
+	vedek.tabData[1] = nil
+	Read(world, vedek)
+	local tab = vns.Bank.Data(vns.guild).tabs[1]
+	equal(tab and tab.s[1] and tab.s[1].k, RUNECLOTH, "no answer at all: the last read stays")
+end)
+
 test("a member who never opened the bank learns its tabs from a guild mate of the same rank", function()
 	local world = BankWorld()
 	table.insert(world.roster, { name = "Mage Two", rank = 4, class = "MAGE" })
@@ -1571,7 +1623,29 @@ test("a member who never opened the bank learns its tabs from a guild mate of th
 	equal(mns.Bank.MyMask(mns.guild), nil, "nothing known for rank 4 yet")
 	equal(next(mns.Bank.Data(mns.guild).tabs), nil, "so nothing kept")
 	mns.UI.Show("bank")
-	check((mns.UI.pages.bank.message:GetText() or ""):find("Open the guild bank once", 1, true), "the page says why")
+	local page = mns.UI.pages.bank
+	check(page.byTab:IsShown(), "the page shows")
+	check((page.tabNote:GetText() or ""):find("Open the guild bank once", 1, true), "and says why no tab shows")
+	equal(page.tabButtons[1]:IsShown(), false, "no tab")
+	check(page.heldButton:IsShown(), "but the Held button")
+	equal(page.slots[1].key, nil, "nothing from the bank")
+	-- What members hold shows before the bank is ever opened.
+	vedek.SetBag(FLASK, 2)
+	world.Advance(3)
+	vedek.ns.Held.List(FLASK, 2)
+	world.Advance(3)
+	mns.UI.Refresh()
+	equal(page.slots[1].held and page.slots[1].held.i, FLASK, "a held item, before the bank was opened")
+	equal(page.heldButton:GetText(), "Held (1)", "counted on the button")
+	check((page.tabNote:GetText() or ""):find("Open the guild bank once", 1, true)
+		and page.tabNote:GetText():find("own bags", 1, true), "both notes: %s", tostring(page.tabNote:GetText()))
+	page.modes.buttons.combined:Click()
+	equal(#page.list.data, 1, "Combined: only the held item")
+	equal(page.list.data[1] and page.list.data[1].key, FLASK, "the flask")
+	local note = page.note:GetText() or ""
+	check(note:find("Open the guild bank once", 1, true) and note:find("Members hold 1 listing", 1, true)
+		and not note:find("different items", 1, true), "note: %s", note)
+	page.modes.buttons.tabs:Click()
 	local two = Join(world, "Mage Two")
 	world.Advance(5)
 	Read(world, two)
@@ -1663,6 +1737,126 @@ test("the Bank page shows a tab laid out as in the bank, and a combined list", f
 	page.search:SetText("flask")
 	equal(#page.list.data, 1, "search")
 	equal(page.list.data[1] and page.list.data[1].key, FLASK, "found the flask")
+end)
+
+test("the Bank page shows held items: a button after the tabs, and in the Combined list", function()
+	local world = Mock.World()
+	world.Put(1, 1, RUNECLOTH, 20)
+	world.Put(2, 6, FLASK, 2)
+	local vedek, vns = Join(world, VEDEK)
+	local mage, mns = Join(world, MAGE)
+	Read(world, vedek)
+	vedek.SetBag(FLASK, 3)
+	vedek.SetBag(SILK, 10)
+	mage.SetBag(FLASK, 1)
+	world.Advance(3)
+	vns.Held.List(FLASK, 3, "raid night")
+	vns.Held.List(SILK, 10)
+	mns.Held.List(FLASK, 1)
+	world.Advance(3)
+
+	vns.UI.Show("bank")
+	local page = vns.UI.pages.bank
+	check(page.heldButton:IsShown(), "a Held button")
+	equal(page.heldButton:GetText(), "Held (3)", "saying how many are held")
+	check(page.heldButton.points[1][2] > page.tabButtons[3].points[1][2], "after the last tab")
+	equal(page.slots[1].key, RUNECLOTH, "the first tab to start with")
+	page.heldButton:Click()
+	-- By name, then by holder.
+	equal(page.slots[1].held and page.slots[1].held.holder, "mage jones", "Mage's flask first")
+	equal(page.slots[2].held and page.slots[2].held.holder, "vedek md", "then Vedek's")
+	equal(page.slots[3].held and page.slots[3].held.i, SILK, "then the silk")
+	equal(page.slots[4].held, nil, "the rest empty")
+	equal(page.slots[1].key, nil, "no bank item in a held slot")
+	equal(page.slots[2].count:GetText(), "3", "the count")
+	equal(page.slots[1].count:GetText(), "", "none shown for one")
+	check((page.tabNote:GetText() or ""):find("own bags", 1, true), "the note says what these are: %s",
+		tostring(page.tabNote:GetText()))
+
+	local tt = vedek.env.GameTooltip
+	page.slots[2].scripts.OnEnter(page.slots[2])
+	local text = table.concat(tt.lines, "\n")
+	check(text:find("Held for the guild by", 1, true) and text:find("Vedek Md", 1, true)
+		and text:find("raid night", 1, true) and text:find("Click to see it on the Held page", 1, true), "tooltip: %s", text)
+	local _, times = text:gsub("Held for the guild by", "")
+	equal(times, 1, "said once")
+	page.slots[2]:Click()
+	local held = vns.UI.pages.held
+	check(held:IsShown(), "clicking opens the Held page")
+	check(held.stop:IsShown(), "on that listing (your own)")
+	equal(held.count:GetText(), "3", "ready to change")
+
+	vns.UI.Show("bank")
+	page.tabButtons[1]:Click()
+	equal(page.slots[1].key, RUNECLOTH, "a tab again")
+	equal(page.slots[1].held, nil, "no held item in a bank slot")
+	-- The note under the grid stays as wide as the grid (inside the window).
+	equal(page.tabNote:GetWidth(), page.grid:GetWidth(), "the note is as wide as the grid")
+	check(page.grid:GetWidth() <= 780 - 28, "which fits the page")
+	-- A tab nobody has read is grey, and says so when picked.
+	local snaps = vns.Bank.Data(vns.guild).tabs
+	local second = snaps[2]
+	snaps[2] = nil
+	vns.UI.Refresh()
+	check(page.tabButtons[2]:GetText():find("|cff808080", 1, true), "unread tab: grey (%s)", page.tabButtons[2]:GetText())
+	check(not page.tabButtons[1]:GetText():find("|cff808080", 1, true), "a read tab isn't")
+	page.tabButtons[2]:Click()
+	check((page.tabNote:GetText() or ""):find("Nothing read from this tab yet", 1, true), "the note says why it's empty")
+	snaps[2] = second
+	page.tabButtons[1]:Click()
+
+	page.modes.buttons.combined:Click()
+	local byKey = {}
+	for _, r in ipairs(page.list.data) do
+		byKey[r.key] = r
+	end
+	local flask, silk = byKey[FLASK], byKey[SILK]
+	check(flask and flask.count == 2 and flask.heldCount == 4 and flask.total == 6, "the bank's flasks and the held ones")
+	check(silk and silk.count == 0 and silk.heldCount == 10, "held only: a row of its own")
+	local rows = {}
+	for _, row in ipairs(page.list.rows) do
+		if row:IsShown() then
+			rows[row.item.key] = Cells(row)
+		end
+	end
+	check(rows[FLASK][2] == "6" and rows[FLASK][4]:find("Consumables", 1, true) and rows[FLASK][4]:find("Held", 1, true),
+		"flask row: %s", table.concat(rows[FLASK], " | "))
+	check(rows[SILK][3] == "" and rows[SILK][4]:find("Held", 1, true) and rows[SILK][5]:find("Vedek Md", 1, true),
+		"silk row: %s", table.concat(rows[SILK], " | "))
+	page.list.onEnter(page.list.rows[1], flask)
+	text = table.concat(tt.lines, "\n")
+	check(text:find("Held by |cff3fc6eaMage Jones|r 1", 1, true) and text:find("Vedek Md|r 3", 1, true)
+		and text:find("Deposited by", 1, true), "flask tooltip: %s", text)
+	page.list.onEnter(page.list.rows[1], silk)
+	text = table.concat(tt.lines, "\n")
+	check(text:find("Held by", 1, true) and not text:find("Deposited by", 1, true), "silk tooltip: %s", text)
+
+	page.search:SetText("mage jones")
+	equal(#page.list.data, 1, "search finds a holder")
+	page.search:SetText("held")
+	equal(#page.list.data, 2, "and \"held\"")
+	page.search:SetText("")
+	page.multi:Click()
+	equal(#page.list.data, 0, "held isn't another tab")
+	page.multi:Click()
+	local note = page.note:GetText() or ""
+	check(note:find("2 different items", 1, true) and note:find("Members hold 3 listings", 1, true), "note: %s", note)
+	page.list.onSort("count")
+	check(page.list.data[1].key == RUNECLOTH and page.list.data[2].key == SILK and page.list.data[3].key == FLASK,
+		"by count, held included")
+
+	-- With all eight tabs, the buttons still fit.
+	local tabs = {}
+	for i = 1, 8 do
+		tabs[i] = { name = "Tab " .. i, viewable = true }
+	end
+	local wide = Mock.World({ tabs = tabs })
+	local gm, gns = Join(wide, VEDEK)
+	Read(wide, gm)
+	gns.UI.Show("bank")
+	local button = gns.UI.pages.bank.heldButton
+	check(button:IsShown() and button.points[1][2] + button:GetWidth() <= 780 - 28, "the Held button fits: %s + %s",
+		tostring(button.points[1][2]), tostring(button:GetWidth()))
 end)
 
 test("the Bank page says who put each item in; search boxes have a clear button", function()
@@ -2082,6 +2276,612 @@ test("a shift-click into an item box closes the split box it opens", function()
 		world.Advance(0)
 		equal(split:IsShown(), true, label .. "left open when no box took the item")
 	end
+end)
+
+--------------------------------------------------------------------------------
+-- Items held for the guild
+--------------------------------------------------------------------------------
+
+local function HeldState(client)
+	return client.ns.Held.State(client.ns.guild)
+end
+
+local function Listing(client, holder, id)
+	return HeldState(client).listings[holder:lower() .. "|" .. id]
+end
+
+-- The newest request someone made for an item.
+local function AskOf(client, asker, id)
+	for _, a in ipairs(HeldState(client).askList) do
+		if a.asker == asker:lower() and a.i == id then
+			return a
+		end
+	end
+end
+
+test("held items: list one, ask for it, and a trade marks it given", function()
+	for _, classic in ipairs({ false, true }) do
+		local label = classic and "TBC: " or "Forever: "
+		local world = Mock.World()
+		local vedek, vns = Join(world, VEDEK, nil, { classic = classic })
+		local mage, mns = Join(world, MAGE, nil, { classic = classic })
+		world.Advance(2)
+		vedek.SetBag(FLASK, 3)
+		vedek.SetBag(LEGGINGS, 1)
+		world.Advance(3)
+		check(not vns.Held.List(FLASK, 5), "%smore than you have: refused", label)
+		check(vedek.Printed("You only have 3"), "%ssays how many there are", label)
+		check(not vns.Held.List(LEGGINGS, 1), "%san item that binds when picked up: refused", label)
+		check(not vns.Held.List(SILK, 1), "%san item you don't have: refused", label)
+		check(vns.Held.List(FLASK, 2, "for raid night"), "%slisted", label)
+		world.Advance(2)
+		local seen = Listing(mage, VEDEK, FLASK)
+		check(seen and seen.c == 2 and seen.r == "for raid night", "%sa guild mate sees it", label)
+
+		check(mns.Held.Ask("vedek md", FLASK, 1, "please"), "%sasked", label)
+		check(not mns.Held.Ask("vedek md", FLASK, 1), "%sasking twice: refused", label)
+		check(not vns.Held.Ask("vedek md", FLASK, 1), "%sasking yourself: refused", label)
+		world.Advance(2)
+		check(vedek.Printed("Request: Mage Jones asks for"), "%sthe holder is told", label)
+		equal(Listing(vedek, VEDEK, FLASK).open, 1, label .. "one request waiting")
+		equal(#vns.Held.Waiting(vns.guild), 1, label .. "waiting on the holder")
+
+		vedek.Trade(mage, { { FLASK, 1 } })
+		world.Advance(6)
+		local ask = AskOf(vedek, MAGE, FLASK)
+		equal(ask and ask.state, "done", label .. "the trade marks it given")
+		equal(ask and ask.gives[1] and ask.gives[1].w, "t", label .. "by trade")
+		equal(Listing(vedek, VEDEK, FLASK).c, 1, label .. "one left held")
+		equal(AskOf(mage, MAGE, FLASK).state, "done", label .. "the asker's client agrees")
+		check(mage.Printed("Vedek Md gave you"), "%sthe asker is told", label)
+		near(Points(vedek, VEDEK), 25, label .. "the holder earns it as a deposit")
+		near(Points(vedek, MAGE), -25, label .. "the asker pays for it as a withdrawal")
+		near(Points(mage, VEDEK), 25, label .. "the same on the asker's leaderboard")
+		local _, row = Points(vedek, VEDEK)
+		equal(row.heldIn, 1, label .. "counted as a held item given")
+		equal(row.itemsIn, 1, label .. "and as an item in")
+		world.Advance(10)
+		equal(Listing(vedek, VEDEK, FLASK).c, 1, label .. "still one held once the bags settle")
+
+		-- A trade with someone who didn't ask, or one called off, gives nothing.
+		local tank = Join(world, TANK, nil, { classic = classic })
+		world.Advance(2)
+		vedek.SetBag(FLASK, 3)
+		world.Advance(3)
+		vedek.Trade(tank, { { FLASK, 1 } }, { cancel = true })
+		world.Advance(6)
+		equal(Listing(vedek, VEDEK, FLASK).c, 1, label .. "a trade called off changes nothing")
+		vedek.Trade(tank, { { FLASK, 1 } })
+		world.Advance(6)
+		equal(#HeldState(vedek).gives, 1, label .. "a trade with someone who didn't ask isn't a handover")
+		equal(Listing(vedek, VEDEK, FLASK).c, 1, label .. "and still enough are left")
+	end
+end)
+
+test("held items: the trade window closing first, and a partner known by first name", function()
+	local world = Mock.World()
+	local vedek, vns = Join(world, VEDEK)
+	local mage, mns = Join(world, MAGE)
+	world.Advance(2)
+	vedek.SetBag(RUNECLOTH, 40)
+	world.Advance(3)
+	vns.Held.List(RUNECLOTH, 40)
+	world.Advance(2)
+	mns.Held.Ask("vedek md", RUNECLOTH, 20)
+	world.Advance(2)
+	vedek.npcFirstOnly = true
+	-- Two stacks of 10 count together; more than asked for isn't more given.
+	vedek.Trade(mage, { { RUNECLOTH, 10 }, { RUNECLOTH, 15 } }, { closeFirst = true })
+	world.Advance(6)
+	local ask = AskOf(vedek, MAGE, RUNECLOTH)
+	equal(ask.state, "done", "given")
+	equal(ask.given, 20, "as many as asked for")
+	-- 20 for the request, then 5 more left the bags: 15 still held.
+	local listing = Listing(vedek, VEDEK, RUNECLOTH)
+	equal(listing.c, 15, "down to what's left in the bags")
+	equal(listing.w, "g", "the 5 beyond the request count as gone")
+	world.Advance(10)
+	equal(Listing(vedek, VEDEK, RUNECLOTH).c, 15, "and no further")
+end)
+
+test("held items: mail to whoever asked, the guild bank, and items used up", function()
+	local world = Mock.World()
+	local vedek, vns = Join(world, VEDEK)
+	local mage, mns = Join(world, MAGE)
+	local tank, tns = Join(world, TANK)
+	world.Advance(2)
+	vedek.SetBag(FLASK, 3)
+	world.Advance(3)
+	vns.Held.List(FLASK, 3)
+	world.Advance(2)
+	mns.Held.Ask("vedek md", FLASK, 1)
+	tns.Held.Ask("vedek md", FLASK, 2)
+	world.Advance(2)
+
+	vedek.Mail("Mage", { { FLASK, 1 } }, { fail = true })
+	world.Advance(6)
+	equal(AskOf(vedek, MAGE, FLASK).state, "open", "a mail that fails gives nothing")
+	equal(Listing(vedek, VEDEK, FLASK).c, 3, "still three held")
+	vedek.Mail("Mage", { { FLASK, 1 } })
+	world.Advance(6)
+	local ask = AskOf(vedek, MAGE, FLASK)
+	equal(ask.state, "done", "the mail marks it given")
+	equal(ask.gives[1].w, "m", "by mail")
+	equal(Listing(vedek, VEDEK, FLASK).c, 2, "two left held")
+	check(mage.Printed("gave you"), "the asker is told")
+
+	-- An item attached and taken off again: nothing changes.
+	vedek.Fire("MAIL_SHOW")
+	vedek.SetBag(FLASK, 1)
+	world.Advance(5)
+	vedek.SetBag(FLASK, 2)
+	vedek.Fire("MAIL_CLOSED")
+	world.Advance(5)
+	equal(Listing(vedek, VEDEK, FLASK).c, 2, "a mail not sent changes nothing")
+
+	-- Into the real guild bank: the listing ends and Tank's request closes.
+	vedek.OpenBank()
+	world.Advance(8)
+	vedek.SetBag(FLASK, 0)
+	world.Deposit(VEDEK, 2, FLASK, 2)
+	world.Advance(8)
+	vedek.CloseBank()
+	world.Advance(5)
+	local listing = Listing(vedek, VEDEK, FLASK)
+	equal(listing.c, 0, "the listing ends")
+	equal(listing.w, "b", "put in the guild bank")
+	local tankAsk = AskOf(tank, TANK, FLASK)
+	equal(tankAsk and tankAsk.state, "gone", "Tank's request closes")
+	equal(tns.Held.StateText(tankAsk), "Put in the guild bank", "and says why")
+	check(tank.Printed("in the guild bank, so your request for it is closed"), "Tank is told")
+	check(vedek.Printed("You put"), "the holder is told")
+	Read(world, vedek)
+	world.Advance(10)
+	near(Points(vedek, VEDEK), 25 + 50, "the mail and the deposit both count, once")
+
+	-- Used up away from the bank: down to what is left.
+	vedek.SetBag(RUNECLOTH, 20)
+	world.Advance(3)
+	vns.Held.List(RUNECLOTH, 20)
+	world.Advance(1)
+	vedek.SetBag(RUNECLOTH, 15)
+	world.Advance(5)
+	equal(Listing(vedek, VEDEK, RUNECLOTH).c, 15, "used up: down to what's left")
+	equal(Listing(vedek, VEDEK, RUNECLOTH).w, "g", "gone from the bags")
+	check(vedek.Printed("You no longer have all of"), "the holder is told")
+	vedek.SetBag(RUNECLOTH, 30)
+	world.Advance(3)
+	vedek.SetBag(RUNECLOTH, 16)
+	world.Advance(3)
+	equal(Listing(vedek, VEDEK, RUNECLOTH).c, 15, "still enough in the bags: unchanged")
+
+	-- Logged in again with fewer in the bags (the bank not loaded yet, say):
+	-- unchanged until a drop is seen.
+	local saved = vedek.Logout()
+	local again, ans = Join(world, VEDEK, saved)
+	again.SetBag(RUNECLOTH, 3)
+	world.Advance(10)
+	equal(Listing(again, VEDEK, RUNECLOTH).c, 15, "no change just from logging in")
+	again.SetBag(RUNECLOTH, 2)
+	world.Advance(5)
+	equal(Listing(again, VEDEK, RUNECLOTH).c, 2, "a drop seen afterwards counts")
+	check(not ans.Held.List(RUNECLOTH, 0) == false, "stopping")
+	world.Advance(2)
+	equal(Listing(mage, VEDEK, RUNECLOTH).c, 0, "stopped holding it")
+end)
+
+test("held requests: cancel, decline, mark given, and what officers can undo", function()
+	local world = Mock.World()
+	local vedek, vns = Join(world, VEDEK)
+	local armor, ans = Join(world, ARMOR)
+	local mage, mns = Join(world, MAGE)
+	local tank, tns = Join(world, TANK)
+	local sleepy, sns = Join(world, SLEEPY)
+	world.Advance(2)
+	tank.SetBag(FLASK, 5)
+	world.Advance(3)
+	tns.Held.List(FLASK, 5)
+	world.Advance(2)
+	mns.Held.Ask("tank smith", FLASK, 2, "for Saturday")
+	sns.Held.Ask("tank", FLASK, 1)
+	world.Advance(2)
+
+	local mageAsk = AskOf(tank, MAGE, FLASK)
+	check(not mns.Held.Give(mageAsk.id, 1), "whoever asked can't mark it given")
+	check(not vns.Held.Give(mageAsk.id, 1), "nor can an officer")
+	check(tns.Held.Give(mageAsk.id, 1, "x"), "the holder can")
+	world.Advance(2)
+	mageAsk = AskOf(mage, MAGE, FLASK)
+	equal(mageAsk.state, "open", "half given: still waiting")
+	equal(mns.Held.StateText(mageAsk), "Waiting (1 of 2 given)", "says how much")
+	equal(Listing(mage, TANK, FLASK).c, 4, "four left held")
+	near(Points(mage, MAGE), -25, "the asker pays for the one given")
+
+	tns.Held.Decline(mageAsk.id)
+	world.Advance(2)
+	equal(AskOf(mage, MAGE, FLASK).state, "declined", "declined")
+	check(mage.Printed("Tank Smith declined your request"), "the asker is told")
+	near(Points(mage, MAGE), -25, "what was given still counts")
+
+	local sleepyAsk = AskOf(tank, SLEEPY, FLASK)
+	check(sleepyAsk, "a request to a first name reaches the holder")
+	check(not mns.Held.Remove(sleepyAsk.id), "a member can't remove someone's request")
+	check(ans.Held.Remove(sleepyAsk.id, "asked twice"), "an officer can")
+	world.Advance(2)
+	equal(AskOf(sleepy, SLEEPY, FLASK).state, "removed", "removed")
+	check(sleepy.Printed("Armor Gurd (an officer) removed your request"), "Sleepy is told")
+
+	vns.Held.Ask("tank smith", FLASK, 1)
+	world.Advance(2)
+	local vedekAsk = AskOf(vedek, VEDEK, FLASK)
+	check(not tns.Held.Cancel(vedekAsk.id), "the holder can't cancel it for them")
+	check(vns.Held.Cancel(vedekAsk.id), "whoever asked can")
+	world.Advance(2)
+	equal(AskOf(tank, VEDEK, FLASK).state, "cancelled", "cancelled")
+
+	equal(ans.Held.TakeBack(mageAsk.id), 1, "an officer takes back what was given")
+	world.Advance(2)
+	near(Points(mage, MAGE), 0, "the asker's points come back")
+	near(Points(mage, TANK), 0, "and the holder's")
+	check(mage.Printed("took back the handover"), "the asker is told")
+	check(tank.Printed("took back the handover"), "so is the holder")
+
+	local hold = Listing(armor, TANK, FLASK).rec
+	check(not mns.Held.Remove(hold.id), "a member can't take a listing down")
+	check(ans.Held.Remove(hold.id), "an officer can")
+	world.Advance(2)
+	equal(Listing(mage, TANK, FLASK).c, 0, "taken down")
+	check(tank.Printed("off the held list"), "the holder is told")
+	check(tns.Held.List(FLASK, 2), "the holder can list it again")
+	world.Advance(2)
+	equal(Listing(mage, TANK, FLASK).c, 2, "back on the list")
+end)
+
+test("held records count only from their author or an officer", function()
+	local world = Mock.World()
+	local vedek, vns = Join(world, VEDEK)
+	local mage, mns = Join(world, MAGE)
+	world.Advance(2)
+	local g = vns.guild
+	local function Rec(rec)
+		rec.t = rec.t or world.time
+		return rec
+	end
+	local hold = Rec({ k = "hold", id = "zzzz01-1", a = "Tank Smith", i = FLASK, c = 2 })
+	equal(vns.Held.Receive(g, { hold }, "Mage Jones-Realm"), 0, "passed on by a member: ignored")
+	equal(vns.Held.Receive(g, { hold }, "Tank-Realm"), 1, "from its author (by first name): taken")
+	local other = Rec({ k = "hold", id = "zzzz02-1", a = "Sleepy Oak", i = LINEN, c = 5 })
+	equal(mns.Held.Receive(mns.guild, { other }, "Armor Gurd-Realm"), 1, "passed on by an officer: taken")
+
+	-- Through the addon channel.
+	local third = Rec({ k = "hold", id = "zzzz06-1", a = "Tank Smith", i = SILK, c = 1, r = "a note; with | odd ~ bits" })
+	mns.Sync.Handle("P1,1,0,1|" .. mns.Sync.EncodeRecord(third), "Tank Smith-Realm")
+	local got = Listing(mage, TANK, SILK)
+	check(got and got.c == 1 and got.r == "a note; with | odd ~ bits", "a P message from its author")
+	mns.Sync.Handle("P1,1,0,1|" .. mns.Sync.EncodeRecord(Rec({ k = "hold", id = "zzzz07-1", a = "Tank Smith",
+		i = THORIUM, c = 1 })), "Mage Jones-Realm")
+	equal(Listing(mage, TANK, THORIUM), nil, "not one passed on by a member")
+
+	local ask = Rec({ k = "ask", id = "zzzz03-1", a = "Mage Jones", h = "tank smith", i = FLASK, c = 1 })
+	local fake = Rec({ k = "give", id = "zzzz04-1", a = "Sleepy Oak", ref = "zzzz03-1", n = "mage jones", i = FLASK, c = 1 })
+	vns.Held.Receive(g, { ask }, "Mage Jones-Realm")
+	vns.Held.Receive(g, { fake }, "Sleepy Oak-Realm")
+	equal(AskOf(vedek, MAGE, FLASK).state, "open", "a handover by someone else doesn't count")
+	near(Points(vedek, MAGE), 0, "and costs nothing")
+	local ask2 = Rec({ k = "ask", id = "zzzz08-1", a = "Mage Jones", h = "tank smith", i = LINEN, c = 2 })
+	local give2 = Rec({ k = "give", id = "zzzz09-1", a = "Tank Smith", ref = "zzzz08-1", n = "mage jones", i = LINEN, c = 5 })
+	vns.Held.Receive(g, { ask2 }, "Mage Jones-Realm")
+	vns.Held.Receive(g, { give2 }, "Tank Smith-Realm")
+	equal(vns.Held.State(g).asks["zzzz08-1"].given, 2, "more given than asked for counts as what was asked")
+	local drop = Rec({ k = "drop", id = "zzzz05-1", a = "Mage Jones", ref = "zzzz01-1" })
+	vns.Held.Receive(g, { drop }, "Mage Jones-Realm")
+	equal(Listing(vedek, TANK, FLASK).c, 2, "a member's drop doesn't take a listing down")
+
+	local V = vns.Held.Valid
+	check(V(Rec({ k = "hold", id = "x-1", a = "Tank Smith", i = FLASK, c = 0 })), "a listing ending is fine")
+	check(not V(Rec({ k = "hold", id = "x-1", a = "Tank Smith", i = FLASK, c = -1 })), "a negative count isn't")
+	check(not V(Rec({ k = "hold", id = "x-1", a = "Tank Smith", i = FLASK, c = 1.5 })), "nor a fraction")
+	check(not V(Rec({ k = "hold", id = "x-1", a = "Tank Smith", i = FLASK, c = 1, w = "q" })), "nor an unknown reason")
+	check(not V(Rec({ k = "ask", id = "x-2", a = "Tank Smith", i = FLASK, c = 0, h = "vedek md" })), "asking for none")
+	check(not V(Rec({ k = "ask", id = "x-2", a = "Tank Smith", i = FLASK, c = 1 })), "asking nobody")
+	check(not V(Rec({ k = "give", id = "x-3", a = "Tank Smith", i = FLASK, c = 1, ref = "x-2", n = "mage jones",
+		w = "q" })), "an unknown way of giving")
+	check(not V(Rec({ k = "give", id = "x-3", a = "Tank Smith", i = FLASK, c = 1, ref = "x-2" })), "giving to nobody")
+	check(not V(Rec({ k = "drop", id = "x-4", a = "Tank Smith" })), "dropping nothing")
+	check(not V(Rec({ k = "steal", id = "x-5", a = "Tank Smith" })), "an unknown kind")
+	check(not V(Rec({ k = "hold", id = "x-6", a = "Tank Smith", i = FLASK, c = 1, r = ("x"):rep(81) })), "a long note")
+end)
+
+test("held records reach guild mates who log in later", function()
+	local world = Mock.World()
+	local vedek = Join(world, VEDEK)
+	local tank, tns = Join(world, TANK)
+	local mage = Join(world, MAGE)
+	world.Advance(20)
+	tank.SetBag(FLASK, 2)
+	world.Advance(3)
+	tns.Held.List(FLASK, 2)
+	world.Advance(3)
+	equal(Listing(mage, TANK, FLASK) and Listing(mage, TANK, FLASK).c, 2, "guild mates online hear at once")
+	local tankSaved = tank.Logout()
+
+	local sleepy = Join(world, SLEEPY)
+	world.Advance(60)
+	check(Listing(sleepy, TANK, FLASK), "an officer passes it on to someone logging in later")
+	sleepy.Logout()
+
+	-- With no officer online, a member doesn't pass someone else's on.
+	vedek.Logout()
+	local fresh, fns = Join(world, SLEEPY)
+	world.Advance(60)
+	equal(Listing(fresh, TANK, FLASK), nil, "a member doesn't pass it on")
+	tank, tns = Join(world, TANK, tankSaved)
+	world.Advance(60)
+	check(Listing(fresh, TANK, FLASK), "the holder sends their own when they log in")
+
+	-- A request made while the holder is away reaches them later.
+	tankSaved = tank.Logout()
+	fns.Held.Ask("tank smith", FLASK, 1, "when you're on")
+	world.Advance(5)
+	tank, tns = Join(world, TANK, tankSaved)
+	world.Advance(60)
+	local a = AskOf(tank, SLEEPY, FLASK)
+	equal(a and a.state, "open", "the holder gets a request made while they were away")
+	check(tank.Printed("Request: Sleepy Oak asks for") and tank.Printed("when you're on"), "and is told when it syncs in")
+	local times = 0
+	for _, line in ipairs(tank.printed) do
+		if line:find("Sleepy Oak asks for", 1, true) then
+			times = times + 1
+		end
+	end
+	equal(times, 1, "once: the login reminder doesn't say it again")
+end)
+
+test("logging in with requests waiting says so, even when the guild is known late (Forever)", function()
+	for _, late in ipairs({ false, true }) do
+		local label = late and "guild known late: " or "guild known at once: "
+		local world = Mock.World()
+		local vedek, vns = Join(world, VEDEK)
+		local mage, mns = Join(world, MAGE)
+		world.Advance(2)
+		vedek.SetBag(FLASK, 3)
+		vedek.SetBag(SILK, 5)
+		world.Advance(3)
+		vns.Held.List(FLASK, 3)
+		vns.Held.List(SILK, 5)
+		world.Advance(2)
+		mns.Held.Ask("vedek md", FLASK, 2, "for Saturday")
+		mns.Held.Ask("vedek md", SILK, 1)
+		world.Advance(2)
+		-- The asker logs out; the holder logs in again, and nobody syncs anything
+		-- new (as with a request made from an alt on the same account).
+		mage.Logout()
+		local saved = vedek.Logout()
+		local again = Mock.Client(world, { name = VEDEK, savedVariables = saved })
+		again.guildLate = late
+		again.rosterDelay = late and 8 or nil -- later than the first count of the bags
+		again.bags[FLASK], again.bags[SILK] = 3, 5
+		again.Login("GuildDonor")
+		world.Advance(5)
+		check(not again.Printed("requests are waiting"), "%snot straight away (guild mates get to sync first)", label)
+		world.Advance(30)
+		check(again.Printed("2 requests are waiting for items you hold for the guild"), "%sthe count", label)
+		check(again.Printed("Mage Jones asks for 2x") and again.Printed("for Saturday"), "%seach request, with its note", label)
+		check(again.Printed("Mage Jones asks for |c") and again.Printed("Silk"), "%sthe other one", label)
+		check(again.Printed("Trade or mail it to them"), "%sand what to do", label)
+		local count = #again.printed
+		world.Advance(120)
+		again.Fire("GUILD_ROSTER_UPDATE", false)
+		world.Advance(30)
+		equal(#again.printed, count, label .. "only once")
+		-- The bags were counted once the guild was known, so a drop now is seen.
+		again.SetBag(SILK, 2)
+		world.Advance(5)
+		equal(Listing(again, VEDEK, SILK).c, 2, label .. "a held item used up after logging in")
+	end
+end)
+
+test("Mail it: at a mailbox the mail is written and the item attached; sending marks it given", function()
+	local world = Mock.World()
+	-- The roster may know a member by first name only; the mail still needs
+	-- the surname (Forever).
+	world.roster[4].name = "Mage"
+	local vedek, vns = Join(world, VEDEK)
+	local mage, mns = Join(world, MAGE)
+	world.Advance(2)
+	vedek.SetBag(RUNECLOTH, 40)
+	vedek.SetBag(FLASK, 1)
+	world.Advance(3)
+	vns.Held.List(RUNECLOTH, 40)
+	world.Advance(2)
+	mns.Held.Ask("vedek md", RUNECLOTH, 15, "for tailoring")
+	world.Advance(2)
+	vns.UI.Show("held")
+	local page = vns.UI.pages.held
+	page.requests.rows[1]:Click("LeftButton")
+	check(page.mail:IsShown() and page.give:IsShown(), "the holder gets Mail it beside Mark given")
+	-- Not at a mailbox: it says to go to one.
+	page.buttons.mail:Click()
+	check(vedek.Printed("Open a mailbox first"), "away from a mailbox: says so")
+	equal(next(vedek.mailItems), nil, "nothing attached")
+	-- At a mailbox: the Send tab, who, what, and 15 split off the stack of 40.
+	vedek.OpenMailbox()
+	page.buttons.mail:Click()
+	local env = vedek.env
+	check(env.SendMailFrame:IsShown(), "on the Send tab")
+	equal(env.SendMailNameEditBox:GetText(), "Mage Jones", "to them, surname and all")
+	check((env.SendMailSubjectEditBox:GetText() or ""):find("Runecloth", 1, true), "about the item")
+	equal(vedek.mailItems[1] and vedek.mailItems[1][1], RUNECLOTH, "the item attached")
+	equal(vedek.mailItems[1] and vedek.mailItems[1][2], 15, "as many as asked for")
+	equal(vedek.mailItems[2], nil, "nothing else")
+	equal(vedek.bags[RUNECLOTH], 25, "the rest stays in the bags")
+	check(vedek.Printed("click Send"), "says what's left to do")
+	-- Clicking again attaches nothing more.
+	page.buttons.mail:Click()
+	equal(vedek.mailItems[2], nil, "already attached")
+	world.Advance(5)
+	equal(Listing(vedek, VEDEK, RUNECLOTH).c, 40, "attaching alone changes nothing")
+	vedek.SendMailNow()
+	world.Advance(6)
+	local ask = AskOf(vedek, "Mage", RUNECLOTH)
+	equal(ask.state, "done", "sending marks it given")
+	equal(ask.gives[1] and ask.gives[1].w, "m", "by mail")
+	equal(Listing(vedek, VEDEK, RUNECLOTH).c, 25, "25 left held")
+	vedek.CloseMailbox()
+	world.Advance(6)
+	equal(Listing(vedek, VEDEK, RUNECLOTH).c, 25, "and still 25 once the mailbox closes")
+	check(mage.Printed("Vedek Md gave you"), "the asker is told")
+
+	-- Fewer in the bags than asked for: what there is, and it says so.
+	mns.Held.Ask("vedek md", RUNECLOTH, 5)
+	world.Advance(2)
+	vedek.bags[RUNECLOTH] = 3
+	vns.UI.Refresh()
+	page.requests.rows[1]:Click("LeftButton")
+	vedek.OpenMailbox()
+	page.buttons.mail:Click()
+	equal(vedek.mailItems[1] and vedek.mailItems[1][2], 3, "all three attached")
+	check(vedek.Printed("2 of"), "and how many are missing")
+	vedek.mailItems = {}
+
+	-- Something on the cursor: left alone.
+	vedek.cursorItem = { FLASK, 1 }
+	page.buttons.mail:Click()
+	check(vedek.Printed("Put down what you're holding"), "the cursor is busy: says so")
+	equal(next(vedek.mailItems), nil, "nothing attached")
+end)
+
+test("a mail whose slots the game cleared before Guild Donor looked still counts", function()
+	local world = Mock.World()
+	local vedek, vns = Join(world, VEDEK)
+	local mage, mns = Join(world, MAGE)
+	world.Advance(2)
+	vedek.SetBag(FLASK, 2)
+	world.Advance(3)
+	vns.Held.List(FLASK, 2)
+	world.Advance(2)
+	mns.Held.Ask("vedek md", FLASK, 1)
+	world.Advance(2)
+	vedek.Mail("Mage", { { FLASK, 1 } }, { clearedFirst = true })
+	world.Advance(6)
+	equal(AskOf(vedek, MAGE, FLASK).state, "done", "given, from what the send slots last held")
+	-- A later mail with nothing attached gives nothing.
+	mns.Held.Ask("vedek md", FLASK, 1)
+	world.Advance(2)
+	vedek.Mail("Mage", {})
+	world.Advance(6)
+	equal(AskOf(vedek, MAGE, FLASK).state, "open", "an empty mail gives nothing")
+	-- Attached, taken off again, then sent empty: nothing.
+	local env = vedek.env
+	vedek.Fire("MAIL_SHOW")
+	vedek.mailItems = { { FLASK, 1 } }
+	vedek.Fire("MAIL_SEND_INFO_UPDATE")
+	vedek.mailItems = {}
+	vedek.Fire("MAIL_SEND_INFO_UPDATE")
+	env.SendMail("Mage", "hi", "")
+	vedek.Fire("MAIL_SEND_SUCCESS")
+	vedek.Fire("MAIL_CLOSED")
+	world.Advance(6)
+	equal(AskOf(vedek, MAGE, FLASK).state, "open", "an item taken off before sending isn't given")
+end)
+
+test("the Held page: hold from the bags, ask, give, and tooltips", function()
+	local world = Mock.World()
+	local vedek, vns = Join(world, VEDEK)
+	local mage, mns = Join(world, MAGE)
+	world.Advance(2)
+	vedek.SetBag(FLASK, 2)
+	world.Advance(3)
+	vns.UI.Show("held")
+	local page = vns.UI.pages.held
+	equal(page.list.rows[1]:IsShown(), false, "nothing held yet")
+	vedek.env.ChatFrameUtil.InsertLink(Mock.Link(FLASK))
+	equal(page.item:GetText(), Mock.Link(FLASK), "a shift-click from the bags fills the Item box")
+	page.count:SetText("2")
+	page.note:SetText("raid night")
+	page.buttons.hold:Click()
+	equal(page.item:GetText(), "", "the boxes clear")
+	world.Advance(2)
+	vns.UI.Refresh()
+	local cells = Cells(page.list.rows[1])
+	check(cells[1]:find("Flask", 1, true) and cells[2] == "2" and cells[3]:find("Vedek Md", 1, true)
+		and cells[4] == "raid night", "listed: %s", table.concat(cells, " | "))
+
+	mns.UI.Show("held")
+	local mpage = mns.UI.pages.held
+	check(mpage.askText:GetText():find("Click an item", 1, true), "nothing picked yet")
+	mpage.list.rows[1]:Click("LeftButton")
+	check(mpage.askText:GetText():find("Ask", 1, true) and mpage.askButton:IsShown(), "ask for someone else's: %s",
+		mpage.askText:GetText())
+	equal(mpage.stop:IsShown(), false, "no stop button on someone else's")
+	equal(mpage.takeDown:IsShown(), false, "no take-down button for members")
+	mpage.askNote:SetText("please")
+	mpage.buttons.ask:Click()
+	world.Advance(2)
+	mns.UI.Refresh()
+	equal(Cells(mpage.list.rows[1])[5]:find("1", 1, true) ~= nil, true, "one asking")
+	local r = Cells(mpage.requests.rows[1])
+	check(r[2]:find("Flask", 1, true) and r[3]:find("Mage Jones", 1, true) and r[4]:find("Vedek Md", 1, true)
+		and r[5]:find("Waiting", 1, true), "the request: %s", table.concat(r, " | "))
+	mpage.requests.rows[1]:Click("LeftButton")
+	check(mpage.cancel:IsShown() and not mpage.give:IsShown(), "whoever asked may cancel, not give")
+
+	vns.UI.Refresh()
+	page.list.rows[1]:Click("LeftButton")
+	check(page.takeDown:IsShown() == false and page.stop:IsShown(), "your own: stop holding it")
+	equal(page.count:GetText(), "2", "the boxes below show your own, to change it")
+	page.requests.rows[1]:Click("LeftButton")
+	check(page.give:IsShown() and page.decline:IsShown() and not page.cancel:IsShown(), "the holder may give or decline")
+	page.buttons.give:Click()
+	vedek.popups[#vedek.popups].data()
+	world.Advance(2)
+	vns.UI.Refresh()
+	equal(page.requests.rows[1]:IsShown(), false, "no requests waiting")
+	page.all:Click()
+	check(Cells(page.requests.rows[1])[5]:find("Given by hand", 1, true), "finished ones on request: %s",
+		Cells(page.requests.rows[1])[5])
+
+	-- An officer may take down someone else's.
+	local armor, ans = Join(world, ARMOR)
+	world.Advance(30)
+	ans.UI.Show("held")
+	ans.UI.pages.held.list.rows[1]:Click("LeftButton")
+	check(ans.UI.pages.held.takeDown:IsShown(), "officers may take a listing down")
+
+	-- A bag tooltip says who holds it; the Held page's own doesn't say it twice.
+	local tt = mage.env.GameTooltip
+	tt:SetOwner(mage.env.CreateFrame("Button"), "ANCHOR_RIGHT")
+	tt:SetHyperlink(Mock.Link(FLASK))
+	local text = table.concat(tt.lines, "\n")
+	check(text:find("Held for the guild by", 1, true) and text:find("Vedek Md|r 1", 1, true), "bag tooltip: %s", text)
+	mns.UI.Show("held")
+	mpage.list.rows[1]:GetScript("OnEnter")(mpage.list.rows[1])
+	text = table.concat(tt.lines, "\n")
+	local _, count = text:gsub("Held for the guild by", "")
+	equal(count, 1, "the page's own tooltip says it once")
+
+	-- The Activity page shows both sides; the leaderboard tooltip counts it.
+	mns.UI.Show("activity")
+	local seen = {}
+	for _, row in ipairs(mns.UI.pages.activity.list.rows) do
+		if row:IsShown() then
+			local c = Cells(row)
+			seen[#seen + 1] = table.concat(c, " | ")
+		end
+	end
+	local all = table.concat(seen, "\n")
+	check(all:find("Vedek Md|r | gave | ", 1, true) and all:find("to Mage Jones | Held | |cff60ff60+25|r", 1, true),
+		"the holder's line: %s", all)
+	check(all:find("Mage Jones|r | received | ", 1, true) and all:find("from Vedek Md | Held | |cffff6060-25|r", 1, true),
+		"the receiver's line: %s", all)
+	mns.UI.Show("board")
+	for _, row in ipairs(mns.UI.pages.board.list.rows) do
+		if row:IsShown() and row.item.key == "vedek md" then
+			row:GetScript("OnEnter")(row)
+		end
+	end
+	check(table.concat(mage.env.GameTooltip.lines, "\n"):find("held items given / received 1 / 0", 1, true),
+		"the leaderboard tooltip: %s", table.concat(mage.env.GameTooltip.lines, "\n"))
 end)
 
 -- Three members take turns: one logs in, reads the bank, maybe overlaps with

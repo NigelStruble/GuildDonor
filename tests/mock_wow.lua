@@ -546,8 +546,15 @@ function Mock.Client(world, options)
 	env.MAX_GUILDBANK_TABS = 8
 
 	-- The player and the guild.
+	-- "NPC" is whoever the player is trading with; client.npcFirstOnly leaves
+	-- out their surname (Forever's may or may not give it).
 	env.UnitName = function(unit)
 		if unit == "player" then return client.first, client.surname end
+		local other = unit == "NPC" and client.tradeWith
+		if other then
+			if client.npcFirstOnly then return other.first end
+			return other.first, other.surname
+		end
 	end
 	env.UnitGUID = function(unit)
 		if unit == "player" then return client.guid end
@@ -560,15 +567,17 @@ function Mock.Client(world, options)
 		end
 		return 4
 	end
+	-- client.guildLate: as on Forever, the guild isn't known until the roster
+	-- has come.
 	env.GetGuildInfo = function(unit)
-		if unit == "player" and client.inGuild then
+		if unit == "player" and client.inGuild and not (client.guildLate and not client.rosterLoaded) then
 			return world.guild, "Rank", MyRank()
 		end
 	end
 	client.rosterLoaded = false
 	env.C_GuildInfo = {
 		GuildRoster = function()
-			After(0.3, function()
+			After(client.rosterDelay or 0.3, function() -- (rosterDelay: a slow roster)
 				client.rosterLoaded = true
 				client.Fire("GUILD_ROSTER_UPDATE", false)
 			end)
@@ -634,6 +643,166 @@ function Mock.Client(world, options)
 		RequestLoadItemDataByID = function(id) ItemInfo(id) end,
 	}
 
+	-- Bags (with the bank): client.bags[item] = count.
+	client.bags = {}
+	local function ItemCount(item)
+		local id = type(item) == "number" and item or tonumber(tostring(item):match("item:(%d+)"))
+		return client.bags[id] or 0
+	end
+	env.GetItemCount = ItemCount
+	env.C_Item.GetItemCount = ItemCount
+	function client.SetBag(id, count)
+		client.bags[id] = count
+		client.Fire("BAG_UPDATE_DELAYED")
+	end
+
+	-- Trades: client.Trade(other, { { item, count }, ... }, options) puts the
+	-- items in the trade window, both accept, and the items move from these
+	-- bags to the other's. options.cancel: nobody accepts; options.closeFirst:
+	-- the window closes before the game says the trade went through.
+	env.ERR_TRADE_COMPLETE = "Trade complete."
+	client.tradeItems = {}
+	env.GetTradePlayerItemLink = function(slot)
+		local t = client.tradeItems[slot]
+		return t and Mock.Link(t[1])
+	end
+	env.GetTradePlayerItemInfo = function(slot)
+		local t = client.tradeItems[slot]
+		if t then return Mock.ITEMS[t[1]][1], 134400, t[2], 1, true end
+	end
+	function client.Trade(other, items, opts)
+		opts = opts or {}
+		client.tradeWith = other
+		client.Fire("TRADE_SHOW")
+		for i, item in ipairs(items) do
+			client.tradeItems[i] = item
+			client.Fire("TRADE_PLAYER_ITEM_CHANGED", i)
+		end
+		client.Fire("TRADE_ACCEPT_UPDATE", 1, 0)
+		if opts.cancel then
+			client.tradeItems = {}
+			client.Fire("TRADE_CLOSED")
+			client.tradeWith = nil
+			return
+		end
+		client.Fire("TRADE_ACCEPT_UPDATE", 1, 1)
+		for _, item in ipairs(items) do
+			client.bags[item[1]] = (client.bags[item[1]] or 0) - item[2]
+			other.bags[item[1]] = (other.bags[item[1]] or 0) + item[2]
+		end
+		client.tradeItems = {}
+		client.Fire("BAG_UPDATE_DELAYED")
+		if opts.closeFirst then
+			client.Fire("TRADE_CLOSED")
+		end
+		client.Fire("UI_INFO_MESSAGE", 0, env.ERR_TRADE_COMPLETE)
+		if not opts.closeFirst then
+			client.Fire("TRADE_CLOSED")
+		end
+		client.tradeWith = nil
+	end
+
+	-- Mail: client.Mail(to, { { item, count }, ... }, options) opens the
+	-- mailbox, attaches the items (they leave the bags), sends, and the game
+	-- says it went (options.fail: it didn't, and the items come back).
+	client.mailItems = {}
+	env.ATTACHMENTS_MAX_SEND = 12
+	env.GetSendMailItem = function(slot)
+		local t = client.mailItems[slot]
+		if t then return Mock.ITEMS[t[1]][1], t[1], 134400, t[2], 1 end
+	end
+	env.SendMail = function(to)
+		client.mailTo = to
+	end
+	-- options.clearedFirst: the send slots are empty by the time SendMail's
+	-- hook looks (only MAIL_SEND_INFO_UPDATE saw them).
+	function client.Mail(to, items, opts)
+		opts = opts or {}
+		client.Fire("MAIL_SHOW")
+		client.mailItems = items
+		for _, item in ipairs(items) do
+			client.bags[item[1]] = (client.bags[item[1]] or 0) - item[2]
+		end
+		client.Fire("MAIL_SEND_INFO_UPDATE")
+		client.Fire("BAG_UPDATE_DELAYED")
+		if opts.clearedFirst then
+			client.mailItems = {}
+		end
+		env.SendMail(to, "Here you go", "")
+		client.mailItems = {}
+		client.Fire("MAIL_SEND_INFO_UPDATE")
+		if opts.fail then
+			for _, item in ipairs(items) do
+				client.bags[item[1]] = (client.bags[item[1]] or 0) + item[2]
+			end
+			client.Fire("MAIL_FAILED")
+		else
+			client.Fire("MAIL_SEND_SUCCESS")
+		end
+		client.Fire("BAG_UPDATE_DELAYED")
+		client.Fire("MAIL_CLOSED")
+	end
+
+	-- The bags as slots (bag 0 only: one stack per item, in item order), the
+	-- cursor, and the mailbox's Send tab.
+	local function Stacks()
+		local ids = {}
+		for id, count in pairs(client.bags) do
+			if count > 0 then ids[#ids + 1] = id end
+		end
+		table.sort(ids)
+		return ids
+	end
+	env.NUM_BAG_SLOTS = 4
+	env.C_Container = {
+		GetContainerNumSlots = function(bag) return bag == 0 and 16 or 0 end,
+		GetContainerItemID = function(bag, slot) return bag == 0 and Stacks()[slot] or nil end,
+		GetContainerItemInfo = function(bag, slot)
+			local id = bag == 0 and Stacks()[slot]
+			if id then return { stackCount = client.bags[id], isLocked = false, itemID = id } end
+		end,
+		PickupContainerItem = function(bag, slot)
+			local id = Stacks()[slot]
+			client.cursorItem = id and { id, client.bags[id] }
+		end,
+		SplitContainerItem = function(bag, slot, count)
+			local id = Stacks()[slot]
+			client.cursorItem = id and { id, count }
+		end,
+	}
+	env.CursorHasItem = function() return client.cursorItem ~= nil end
+	env.ClickSendMailItemButton = function(slot)
+		local item = client.cursorItem
+		if not item or client.mailItems[slot] then return end
+		client.mailItems[slot] = item
+		client.bags[item[1]] = client.bags[item[1]] - item[2]
+		client.cursorItem = nil
+		client.Fire("MAIL_SEND_INFO_UPDATE")
+		client.Fire("BAG_UPDATE_DELAYED")
+	end
+	env.SendMailFrame = W.New("Frame", nil, "SendMailFrame")
+	env.SendMailFrame:Hide()
+	env.MailFrameTab2 = W.New("Button", nil, "MailFrameTab2")
+	env.MailFrameTab2:SetScript("OnClick", function() env.SendMailFrame:Show() end)
+	env.SendMailNameEditBox = W.New("EditBox", nil, "SendMailNameEditBox")
+	env.SendMailSubjectEditBox = W.New("EditBox", nil, "SendMailSubjectEditBox")
+	function client.OpenMailbox()
+		client.Fire("MAIL_SHOW")
+	end
+	-- The Send button: what the boxes and slots hold goes.
+	function client.SendMailNow()
+		local sent = client.mailItems
+		env.SendMail(env.SendMailNameEditBox:GetText(), env.SendMailSubjectEditBox:GetText(), "")
+		client.mailItems = {}
+		client.lastMail = { to = env.SendMailNameEditBox:GetText(), items = sent }
+		client.Fire("MAIL_SEND_SUCCESS")
+		client.Fire("MAIL_SEND_INFO_UPDATE")
+	end
+	function client.CloseMailbox()
+		env.SendMailFrame:Hide()
+		client.Fire("MAIL_CLOSED")
+	end
+
 	-- The guild bank.
 	env.GetNumGuildBankTabs = function() return #world.tabs end
 	local function CanView(tab)
@@ -645,11 +814,19 @@ function Mock.Client(world, options)
 		if t then return t.name, t.icon or 133784, CanView(tab), true, 0, 0, false end
 	end
 	-- A tab's items come after QueryGuildBankTab (and then stay current).
+	-- client.answerOnce: as seen on Forever, the bank window asks for the tab
+	-- it shows when it opens, and asking again for a tab already sent since
+	-- then gets no answer.
 	client.tabQueries = {}
 	client.tabData = {}
+	client.tabsSent = {}
 	env.QueryGuildBankTab = function(tab)
 		client.tabQueries[#client.tabQueries + 1] = tab
-		if client.bankSilent then return end
+		if client.bankSilent or (client.silentTabs and client.silentTabs[tab]) then return end
+		if client.answerOnce then
+			if client.tabsSent[tab] then return end
+			client.tabsSent[tab] = true
+		end
 		After(world.logDelay, function()
 			if not client.bankOpen or not CanView(tab) then return end
 			client.tabData[tab] = true
@@ -716,8 +893,13 @@ function Mock.Client(world, options)
 
 	function client.OpenBank()
 		client.bankOpen = true
+		client.tabsSent = {}
 		env.GuildBankFrame = env.GuildBankFrame or W.New("Frame", nil, "GuildBankFrame")
 		client.Fire("PLAYER_INTERACTION_MANAGER_FRAME_SHOW", 10)
+		if client.answerOnce then
+			-- The bank window's own request for the tab on show.
+			env.QueryGuildBankTab(env.GetCurrentGuildBankTab())
+		end
 	end
 	function client.CloseBank()
 		client.bankOpen = false

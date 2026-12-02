@@ -49,14 +49,34 @@ in. For WoW: Forever and Burning Crusade Classic Anniversary.
   member.
 - **What's in the bank, from anywhere.** The **Bank** page shows the guild
   bank's gold and items as last read by you or a guild mate. **By tab**
-  lays each tab out the way the bank does. **Combined** merges stacks into
+  lays each tab out the way the bank does (a tab nobody has read yet shows
+  grey). **Combined** merges stacks into
   one line per item, says which tabs each item is in, and marks the ones
   spread over more than one tab (with a filter to show only those).
+  Items members hold for the guild in their own bags are part of it too:
+  a **Held** button after the tab buttons lays them out like a tab (click
+  one to ask for it on the Held page), and Combined counts them in, with
+  "Held" in the Tabs column in blue.
   Both say who put each item in: hover an item, or see the **Deposited by**
   column in Combined (searching for a member's name finds what they put
   in). Hovering an item in the game's own guild bank window shows the
   same list, and any other item tooltip (your bags, a link in chat) says
   how many the guild bank held when last read and who put them in.
+- **Items held for the guild.** Something too valuable to leave in the bank
+  can stay in a member's own bags and still be the guild's: on the **Held**
+  page, shift-click it from your bags and click **Hold it** (or type
+  `/donor hold`). Guild mates see what each member holds, in the list and on
+  item tooltips, and can click an item to ask for it, with a note. The
+  holder is told when the request reaches them, and again after logging in
+  while it waits. When they trade or mail the item to whoever asked, Guild
+  Donor marks the request given by itself; at a mailbox, **Mail it** on the
+  request writes the mail and attaches the item, so all that's left is
+  Send. They can also mark it given by hand, or decline it. Whoever asked can cancel, and officers can remove
+  a request or take a listing down. A handover counts like the bank: the
+  holder earns the item's points as a deposit and whoever asked pays for it
+  as a withdrawal, and it shows on the Activity page. Putting a held item in
+  the real guild bank takes it off the list (the deposit counts as usual),
+  and so does selling or using it.
 - **Bank tab permissions are kept.** If the guild closes a tab to some ranks,
   Guild Donor doesn't show that tab's contents or its log lines to members
   of those ranks, and doesn't keep them in their saved data either.
@@ -103,6 +123,8 @@ officers, so nobody else can hand out points.
 | `/donor status` | What Guild Donor holds and how many guild mates it shares with |
 | `/donor sync` | Compare records with guild mates now |
 | `/donor bank` | Open the Bank page |
+| `/donor held` | Open the Held page: items held for the guild, and requests |
+| `/donor hold <item> [count] [note]` | Hold an item from your bags for the guild (`/donor unhold <item>` stops) |
 | `/donor settings` | Open the Settings page |
 | `/donor tooltip` | Turn the points line on item tooltips on or off |
 | `/donor notify` | Turn the messages about your own points on or off |
@@ -135,8 +157,9 @@ Names can be given with or without the surname.
   can lose some. Each member also only sees the tabs their rank can view.
 - How bank tab permissions are kept: Guild Donor learns which tabs your rank
   may see when you open the guild bank, or from a guild mate of the same
-  rank (going by the guild roster). Until then the Bank page shows no tab,
-  and the Activity page shows no item lines but your own. If the guild
+  rank (going by the guild roster). Until then the Bank page shows no tab
+  (only what members hold for the guild), and the Activity page shows no
+  item lines but your own. If the guild
   changes a rank's tab permissions, Guild Donor follows once someone of that
   rank opens the bank. Points still count every tab, so everyone's
   leaderboard adds up the same.
@@ -149,6 +172,12 @@ Names can be given with or without the surname.
   is. Guild Donor credits the newest deposits of that item until they add
   up to what the bank holds. Anything left over was put in before Guild
   Donor's records start, or moved over from another tab.
+- Held items: only the holder's own game can see their bags, trades and
+  mail, so a handover is noticed when the holder has Guild Donor running. A
+  request reaches the holder when both of you are online, or through an
+  officer; a listing reaches guild mates from its holder or an officer.
+  Guild mates who aren't officers don't pass on anyone else's, so nobody
+  can make up a request or a handover for someone else.
 - The bank log only says how many hours ago something happened, so times
   are shown to the hour. Something done in the hour around the start of a
   week, month or season counts toward the new one.

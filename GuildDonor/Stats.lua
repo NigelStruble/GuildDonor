@@ -8,7 +8,9 @@ local L, U = ns.L, ns.U
 -- in and taking it back out earns nothing), and guild-paid repairs take off
 -- their share (nothing by default). Officer adjustments add or take off
 -- points; credited gold and items (say, a donation sent by mail) count as
--- deposits. A voided log line counts for nothing.
+-- deposits. A voided log line counts for nothing. An item held for the guild
+-- and given to someone who asked for it (Held.lua) counts as a deposit by
+-- its holder and a withdrawal by whoever asked.
 --
 -- Periods: this week (since the weekly reset), this month, this season
 -- (since an officer last started one; all time before the first) and all
@@ -24,6 +26,7 @@ local pairs, ipairs, floor = pairs, ipairs, math.floor
 local Mid = ns.Store.Mid
 
 St.PERIODS = { "week", "month", "season", "all" }
+St.HELD = -1 -- the "tab" of items given from a member's bags (Held.lua)
 St.PERIOD_NAMES = {
 	week = L["This week"], month = L["This month"], season = L["Season"], all = L["All time"],
 }
@@ -199,11 +202,12 @@ end
 -- out are worth in points (before the withdrawal share). The points split
 -- three ways: goldPoints + itemPoints + officerPoints = points, with
 -- credited gold and items counted as gold and items; adjusted is every
--- officer record, credits included.
+-- officer record, credits included. heldIn and heldOut are the items given
+-- and received from members' bags (counted in itemsIn and itemsOut too).
 local function NewRow(key, name)
 	return {
 		key = key, name = name, points = 0, goldIn = 0, goldOut = 0, repairs = 0,
-		itemsIn = 0, itemsOut = 0, valueIn = 0, valueOut = 0,
+		itemsIn = 0, itemsOut = 0, valueIn = 0, valueOut = 0, heldIn = 0, heldOut = 0,
 		goldPoints = 0, itemPoints = 0, officerPoints = 0, adjusted = 0, last = 0,
 	}
 end
@@ -315,6 +319,40 @@ function St.Board(g, period)
 		end
 	end
 
+	-- Held items given for requests: a deposit by the holder, a withdrawal by
+	-- whoever asked.
+	for _, give in ipairs(ns.Held.Gives(g)) do
+		local per = ns.Values.PerItem(g, give.i, give.t)
+		if not per then
+			pending = true
+		end
+		per = per or 0
+		if Counts(give.holder, give.t) then
+			local r = Row(give.holder, St.DisplayName(g, give.holder))
+			local points = per * give.c
+			r.points = r.points + points
+			r.itemPoints = r.itemPoints + points
+			r.itemsIn = r.itemsIn + give.c
+			r.valueIn = r.valueIn + points
+			r.heldIn = r.heldIn + give.c
+			if give.t > r.last then
+				r.last = give.t
+			end
+		end
+		if Counts(give.asker, give.t) then
+			local r = Row(give.asker, St.DisplayName(g, give.asker))
+			local points = -per * give.c * st.wfac
+			r.points = r.points + points
+			r.itemPoints = r.itemPoints + points
+			r.itemsOut = r.itemsOut + give.c
+			r.valueOut = r.valueOut + per * give.c
+			r.heldOut = r.heldOut + give.c
+			if give.t > r.last then
+				r.last = give.t
+			end
+		end
+	end
+
 	local total, members = 0, 0
 	for _, r in ipairs(rows) do
 		r.excluded = st.excluded[r.key] or false
@@ -371,7 +409,10 @@ end
 -- The activity list
 --------------------------------------------------------------------------------
 
--- Every log line, newest first, as { e, tab, t, member }.
+-- Every log line, newest first, as { e, tab, t, member }. A held item given
+-- for a request is two lines on tab St.HELD, with held = the handover: the
+-- holder's (e.k "d") and the receiver's ("w"); e is made up to look like a
+-- log line.
 function St.Activity(g)
 	local c = Cache(g)
 	if c.activity then
@@ -381,6 +422,14 @@ function St.Activity(g)
 	for tab, log in pairs(g.log) do
 		for index, e in ipairs(log) do
 			list[#list + 1] = { e = e, tab = tab, t = Mid(e), index = index, member = St.Canon(g, U.NameKey(e.n)) }
+		end
+	end
+	for index, give in ipairs(ns.Held.Gives(g)) do
+		for _, side in ipairs({ { "d", give.holder, give.asker }, { "w", give.asker, give.holder } }) do
+			list[#list + 1] = {
+				e = { k = side[1], n = St.DisplayName(g, side[2]), i = give.i, c = give.c, lo = give.t, hi = give.t },
+				tab = St.HELD, t = give.t, index = index, member = side[2], other = side[3], held = give,
+			}
 		end
 	end
 	table.sort(list, function(a, b)
@@ -474,6 +523,8 @@ St.VERBS = VERBS
 function St.TabName(tab)
 	if tab == ns.Store.MONEY then
 		return L["Money"]
+	elseif tab == St.HELD then
+		return L["Held"]
 	end
 	local name = GetGuildBankTabInfo and GetGuildBankTabInfo(tab)
 	if name and name ~= "" then
