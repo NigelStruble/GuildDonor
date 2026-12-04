@@ -11,6 +11,14 @@ local L, U = ns.L, ns.U
 --   k = "void":   tab, ek, en, ei, ec, ex, lo, hi (the log line), r
 --   k = "season": s (start time), v (name)
 --   k = "undo":   ref (the record taken back)
+--   k = "raffle": a raffle drawn (Raffle.lua): s (start of its window), b
+--                 (what counted: "gold" or "points"), p (prize pool, copper),
+--                 gd (gold donated in the window), q (pool %), gp (grand
+--                 prize %), wt (1 weighted), mn (least to enter), xo (1
+--                 officers left out), d (the draw's seed), w (winners,
+--                 "<name key>*<prize>+..." in place order), x (entrants,
+--                 "<name key>*<weight>+...")
+--   k = "paid":   ref (the raffle), n (the winner's name key), g (copper)
 -- plus id, a (author's name) and t (time) on every record.
 --
 -- Settings keys: gold (points per gold), wfac (share of a withdrawal taken
@@ -19,7 +27,8 @@ local L, U = ns.L, ns.U
 -- item:<id> (points each), cat:<class> or cat:<class>.<subclass>
 -- (multiplier), want:<id> ("multiplier,goal"; "" ends it), excl:<name key>
 -- (1 leaves the member off the leaderboard), mreset:<name key> (points count
--- from this time).
+-- from this time), raffle (the raffle's settings, Raffle.lua), rx:<name key>
+-- (1 leaves the member out of raffles).
 --
 -- Who may add records: only members at or above the officer rank. A client
 -- takes records only from a sender who is an officer by its own roster, so
@@ -85,7 +94,7 @@ function O.Settings(g)
 	end
 	st = {
 		items = {}, cats = {}, wanted = {}, excluded = {}, mreset = {},
-		adjustments = {}, voids = {}, seasons = {}, undone = {}, records = {},
+		adjustments = {}, voids = {}, seasons = {}, undone = {}, records = {}, raffles = {}, paid = {},
 	}
 	local latest = {} -- [key] = record
 	for _, rec in pairs(g.officer) do
@@ -115,9 +124,14 @@ function O.Settings(g)
 				st.voids[#st.voids + 1] = rec
 			elseif rec.k == "season" and type(rec.s) == "number" then
 				st.seasons[#st.seasons + 1] = rec
+			elseif rec.k == "raffle" then
+				st.raffles[#st.raffles + 1] = rec
+			elseif rec.k == "paid" then
+				st.paid[#st.paid + 1] = rec
 			end
 		end
 	end
+	st.latest = latest -- [key] = the newest set record
 	local function Value(key)
 		local rec = latest[key]
 		return rec and rec.v
@@ -232,7 +246,7 @@ end
 -- Records from others
 --------------------------------------------------------------------------------
 
-local KINDS = { set = true, adj = true, void = true, season = true, undo = true }
+local KINDS = { set = true, adj = true, void = true, season = true, undo = true, raffle = true, paid = true }
 
 local function Valid(rec)
 	if type(rec) ~= "table" or type(rec.id) ~= "string" or #rec.id > 24 or not KINDS[rec.k] then
@@ -256,6 +270,11 @@ local function Valid(rec)
 		return type(rec.s) == "number"
 	elseif rec.k == "undo" then
 		return type(rec.ref) == "string"
+	elseif rec.k == "raffle" then
+		return type(rec.s) == "number" and type(rec.p) == "number" and rec.p >= 0 and type(rec.d) == "number"
+			and type(rec.w) == "string" and type(rec.x) == "string" and (rec.b == "gold" or rec.b == "points")
+	elseif rec.k == "paid" then
+		return type(rec.ref) == "string" and type(rec.n) == "string" and type(rec.g) == "number"
 	end
 	return false
 end
@@ -440,6 +459,12 @@ function O.Describe(rec, g)
 	elseif rec.k == "undo" then
 		local target = g.officer[rec.ref]
 		return L["Took back: %s"]:format(target and O.Describe(target, g) or rec.ref)
+	elseif rec.k == "raffle" then
+		local first = tostring(rec.w):match("^(.-)%*")
+		return L["Raffle drawn: pool %s, grand prize to %s"]:format(U.Money(rec.p), first and ns.Stats.DisplayName(g, first)
+			or "?")
+	elseif rec.k == "paid" then
+		return L["Raffle prize paid to %s: %s"]:format(ns.Stats.DisplayName(g, rec.n), U.Money(rec.g))
 	end
 	return rec.k
 end

@@ -34,7 +34,9 @@ in. For WoW: Forever and Burning Crusade Classic Anniversary.
   they should.
 - **Tiers to climb.** Newcomer, Supporter, Contributor, Benefactor, Patron
   and Pillar of the Guild. Guild Donor tells you when you move up, and how
-  far the next tier is.
+  far the next tier is. When you close the guild bank, one message sums up
+  the points your deposits and withdrawals came to on that visit, so
+  restacking items doesn't flood your chat.
 - **A wish list.** Officers can mark items the guild needs as wanted, with a
   bonus (say, double points) and a goal. The **Wanted** page shows progress
   toward each goal, and item tooltips show the bonus. To add an item, open
@@ -77,12 +79,47 @@ in. For WoW: Forever and Burning Crusade Classic Anniversary.
   as a withdrawal, and it shows on the Activity page. Putting a held item in
   the real guild bank takes it off the list (the deposit counts as usual),
   and so does selling or using it.
+- **Ask the whole guild.** For something nobody holds, put it in the Item
+  box on the Held page and click **Ask the guild** (or type `/donor ask`).
+  Guild mates who have it in their bags are told, and item tooltips say who
+  asked. Anyone can trade or mail it to you, or use **Mail it**, and it's
+  marked given by itself, with points as for held items. If someone marks
+  it given by hand, it counts once you click **Got it** (or **Didn't get
+  it**). If the item goes into the guild bank, you're told, and the request
+  stays open until it's given or you cancel it.
+- **Ask for enchants.** When an enchanter with Guild Donor opens their
+  Enchanting window, Guild Donor learns the enchants they know and what each
+  one takes, and shares it. The **Enchants** page lists them all, with their
+  materials, who knows them and what they're worth; pick one and click
+  **Ask for it** (or `/donor ask` with an enchant's link). Enchanters who
+  know it are told. When one of them enchants your item in the trade
+  window's bottom slot and the trade goes through, the request is marked
+  given: the enchanter earns the points for the materials they supplied,
+  and you pay for them. Materials you hand over yourself, in that trade or
+  one up to two hours before, don't count.
+- **A guild raffle.** The **Raffle** page shows everyone the next raffle:
+  its rules, the prize pool so far, and each entrant with what they gave
+  and their chance. Officers set it up: whether gold donated or points
+  earned counts, over how many days (or since the last raffle), the prize
+  pool as a share of the gold donated, how many winners, the grand prize's
+  share (the rest split evenly), chances by what each gave or equal, the
+  least to enter, and whether officers or named members are left out. When
+  an officer draws it, every guild mate with Guild Donor gets the result,
+  and anyone's Guild Donor can check that drawing again from the same
+  entrants gives the same winners. **Past raffles** keeps the log. Officers
+  can mark prizes paid (their withdrawal of the prize then counts for
+  nothing), post the results in guild chat with **Announce**, or take a
+  raffle back.
 - **Bank tab permissions are kept.** If the guild closes a tab to some ranks,
   Guild Donor doesn't show that tab's contents or its log lines to members
   of those ranks, and doesn't keep them in their saved data either.
 - **Settings.** Checkboxes for every option, on the **Settings** page of the
   window (or right-click the minimap button) and in the game's options
-  under AddOns.
+  under AddOns. Under **Messages in chat**, each kind of message Guild Donor
+  sends by itself can be turned off: your points and tiers, requests for
+  items you hold, requests to the guild you could fill, what happens to
+  your own requests and handovers, the list at login, and the sound with
+  requests. Replies to what you do yourself always show.
 - **On the guild bank and the minimap.** A Guild Donor button sits on the
   guild bank window, and another on the minimap (drag it around the edge,
   or hide it with `/donor minimap`). If you use a data broker display,
@@ -125,9 +162,12 @@ officers, so nobody else can hand out points.
 | `/donor bank` | Open the Bank page |
 | `/donor held` | Open the Held page: items held for the guild, and requests |
 | `/donor hold <item> [count] [note]` | Hold an item from your bags for the guild (`/donor unhold <item>` stops) |
+| `/donor ask <item or enchant> [count] [note]` | Ask the whole guild for an item nobody holds, or for an enchant |
 | `/donor settings` | Open the Settings page |
 | `/donor tooltip` | Turn the points line on item tooltips on or off |
 | `/donor notify` | Turn the messages about your own points on or off |
+| `/donor raffle` | Open the Raffle page |
+| `/donor asks`, `fill`, `updates`, `login`, `sound`, `results` | Turn a kind of message on or off (see Settings) |
 | `/donor share` | Turn sharing with guild mates on or off |
 | `/donor minimap` | Show or hide the minimap button |
 | `/donor help` | List the commands |

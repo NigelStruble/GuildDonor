@@ -27,6 +27,13 @@ Mock.ITEMS = {
 	[14551] = { "Edgemaster's Handguards", 4, 62, 4, 4, 2 }, -- binds when equipped
 }
 
+-- Enchants (spell IDs) and their names.
+Mock.SPELLS = {
+	[20034] = "Enchant Weapon - Crusader",
+	[13890] = "Enchant Boots - Minor Speed",
+	[20025] = "Enchant Chest - Greater Stats",
+}
+
 local QUALITY_COLORS = { [0] = "ff9d9d9d", [1] = "ffffffff", [2] = "ff1eff00", [3] = "ff0070dd", [4] = "ffa335ee" }
 
 function Mock.Link(id)
@@ -541,8 +548,9 @@ function Mock.Client(world, options)
 	env.TooltipDataProcessor = {
 		AddTooltipPostCall = function(kind, func) client.tooltipCalls[#client.tooltipCalls + 1] = func end,
 	}
-	env.PlaySound = function() end
-	env.SOUNDKIT = {}
+	client.pings = 0 -- request sounds played
+	env.PlaySound = function(sound) if sound == 3081 then client.pings = client.pings + 1 end end
+	env.SOUNDKIT = { TELL_MESSAGE = 3081 }
 	env.MAX_GUILDBANK_TABS = 8
 
 	-- The player and the guild.
@@ -598,7 +606,17 @@ function Mock.Client(world, options)
 	end
 
 	-- Addon messages, with the game's allowance of about ten, then one a second.
+	-- Chat sent by the player: client.chat = { { text, kind } }; messages over
+	-- 255 characters or with colour codes are refused, as the game does.
+	client.chat = {}
+	local function SendChat(text, kind)
+		assert(type(text) == "string" and #text <= 255, "chat message too long")
+		assert(not text:find("|c", 1, true), "chat message with colour codes")
+		client.chat[#client.chat + 1] = { text = text, kind = kind }
+	end
+	env.SendChatMessage = SendChat
 	env.C_ChatInfo = {
+		SendChatMessage = SendChat,
 		RegisterAddonMessagePrefix = function(prefix) client.prefixes[prefix] = true return true end,
 		InChatMessagingLockdown = function() return client.lockdown or false end,
 		SendAddonMessage = function(prefix, text, channel)
@@ -670,6 +688,18 @@ function Mock.Client(world, options)
 		local t = client.tradeItems[slot]
 		if t then return Mock.ITEMS[t[1]][1], 134400, t[2], 1, true end
 	end
+	-- options.receive = { { item, count }, ... }: what the partner puts in;
+	-- options.enchant = spell: the player casts it on the partner's item in
+	-- the bottom slot (options.noItem: there is no item there).
+	client.tradeTargetItems = {}
+	env.GetTradeTargetItemLink = function(slot)
+		local t = client.tradeTargetItems[slot]
+		return t and Mock.Link(t[1])
+	end
+	env.GetTradeTargetItemInfo = function(slot)
+		local t = client.tradeTargetItems[slot]
+		if t then return Mock.ITEMS[t[1]][1], 134400, t[2], 1, true end
+	end
 	function client.Trade(other, items, opts)
 		opts = opts or {}
 		client.tradeWith = other
@@ -678,9 +708,20 @@ function Mock.Client(world, options)
 			client.tradeItems[i] = item
 			client.Fire("TRADE_PLAYER_ITEM_CHANGED", i)
 		end
+		for i, item in ipairs(opts.receive or {}) do
+			client.tradeTargetItems[i] = item
+			client.Fire("TRADE_TARGET_ITEM_CHANGED", i)
+		end
+		if opts.enchant then
+			if not opts.noItem then
+				client.tradeTargetItems[7] = { 14551, 1 }
+				client.Fire("TRADE_TARGET_ITEM_CHANGED", 7)
+			end
+			client.Fire("UNIT_SPELLCAST_SUCCEEDED", "player", "Cast-1", opts.enchant)
+		end
 		client.Fire("TRADE_ACCEPT_UPDATE", 1, 0)
 		if opts.cancel then
-			client.tradeItems = {}
+			client.tradeItems, client.tradeTargetItems = {}, {}
 			client.Fire("TRADE_CLOSED")
 			client.tradeWith = nil
 			return
@@ -690,7 +731,11 @@ function Mock.Client(world, options)
 			client.bags[item[1]] = (client.bags[item[1]] or 0) - item[2]
 			other.bags[item[1]] = (other.bags[item[1]] or 0) + item[2]
 		end
-		client.tradeItems = {}
+		for _, item in ipairs(opts.receive or {}) do
+			client.bags[item[1]] = (client.bags[item[1]] or 0) + item[2]
+			other.bags[item[1]] = (other.bags[item[1]] or 0) - item[2]
+		end
+		client.tradeItems, client.tradeTargetItems = {}, {}
 		client.Fire("BAG_UPDATE_DELAYED")
 		if opts.closeFirst then
 			client.Fire("TRADE_CLOSED")
@@ -700,6 +745,81 @@ function Mock.Client(world, options)
 			client.Fire("TRADE_CLOSED")
 		end
 		client.tradeWith = nil
+	end
+
+	-- The Enchanting window: client.recipes = { { spell, mats = { { item, n } } },
+	-- { spell, item } (makes an item), { header = name } (Anniversary) };
+	-- client.OpenProfession() shows it.
+	client.recipes = {}
+	if options.classic then
+		local function R(i) return client.recipes[i] end
+		env.GetNumTradeSkills = function() return #client.recipes end
+		env.GetTradeSkillInfo = function(i)
+			local r = R(i)
+			if r then return r.header or Mock.SPELLS[r.spell] or "Recipe", r.header and "header" or "optimal" end
+		end
+		env.GetTradeSkillRecipeLink = function(i)
+			local r = R(i)
+			if r and r.spell then return ("|cffffd000|Henchant:%d|h[Enchanting: %s]|h|r"):format(r.spell, Mock.SPELLS[r.spell] or "?") end
+		end
+		env.GetTradeSkillItemLink = function(i)
+			local r = R(i)
+			if r and r.item then return Mock.Link(r.item) end
+			if r and r.spell then return ("|cffffd000|Henchant:%d|h[%s]|h|r"):format(r.spell, Mock.SPELLS[r.spell] or "?") end
+		end
+		env.GetTradeSkillNumReagents = function(i)
+			local r = R(i)
+			return r and r.mats and #r.mats or 0
+		end
+		env.GetTradeSkillReagentInfo = function(i, k)
+			local m = R(i).mats[k]
+			return Mock.ITEMS[m[1]][1], 134400, m[2], 0
+		end
+		env.GetTradeSkillReagentItemLink = function(i, k) return Mock.Link(R(i).mats[k][1]) end
+		env.IsTradeSkillLinked = function() return false end
+		env.GetSpellInfo = function(s)
+			if Mock.SPELLS[s] then return Mock.SPELLS[s], nil, 135000 + s end
+		end
+	else
+		local function Recipe(id)
+			for _, r in ipairs(client.recipes) do
+				if r.spell == id then return r end
+			end
+		end
+		env.C_TradeSkillUI = {
+			GetAllRecipeIDs = function()
+				local ids = {}
+				for _, r in ipairs(client.recipes) do
+					if r.spell then ids[#ids + 1] = r.spell end
+				end
+				return ids
+			end,
+			GetRecipeInfo = function(id)
+				local r = Recipe(id)
+				if r then return { recipeID = id, learned = true, isEnchantingRecipe = not r.item } end
+			end,
+			GetRecipeSchematic = function(id)
+				local slots = {}
+				for _, m in ipairs(Recipe(id).mats or {}) do
+					slots[#slots + 1] = { reagents = { { itemID = m[1] } }, reagentType = 1, quantityRequired = m[2], required = true }
+				end
+				-- An optional reagent, which doesn't count.
+				slots[#slots + 1] = { reagents = { { itemID = 2589 } }, reagentType = 0, quantityRequired = 1, required = false }
+				return { reagentSlotSchematics = slots }
+			end,
+			IsTradeSkillLinked = function() return false end,
+			IsTradeSkillGuild = function() return false end,
+			IsNPCCrafting = function() return false end,
+		}
+		env.Enum.CraftingReagentType = { Modifying = 0, Basic = 1, Finishing = 2 }
+		env.C_Spell = {
+			GetSpellName = function(s) return Mock.SPELLS[s] end,
+			GetSpellTexture = function(s) return 135000 + s end,
+		}
+	end
+	function client.OpenProfession()
+		client.Fire("TRADE_SKILL_SHOW")
+		client.Fire(options.classic and "TRADE_SKILL_UPDATE" or "TRADE_SKILL_LIST_UPDATE")
 	end
 
 	-- Mail: client.Mail(to, { { item, count }, ... }, options) opens the

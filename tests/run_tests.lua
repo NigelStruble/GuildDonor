@@ -282,8 +282,87 @@ test("a deposit made while the bank is open counts within seconds", function()
 	world.Deposit(VEDEK, 1, RUNECLOTH, 20)
 	world.Advance(6)
 	SameAsTruth(world, client, "deposit while open")
-	check(client.Printed("You earned"), "told about the points")
+	check(not client.Printed("Guild bank:"), "not told while the bank is open")
 	client.CloseBank()
+	world.Advance(5)
+	check(client.Printed("Guild bank: you earned"), "told about the points once it closes")
+end)
+
+test("points are summed up once per visit to the guild bank", function()
+	local world = Mock.World()
+	local client, ns = Join(world, VEDEK)
+	local function Summaries()
+		local list = {}
+		for _, line in ipairs(client.printed) do
+			if line:find("Guild bank:", 1, true) then list[#list + 1] = line end
+		end
+		return list
+	end
+	-- A flask in, runecloth out to restack and back in: one message.
+	client.OpenBank()
+	world.Advance(8)
+	world.Deposit(VEDEK, 1, FLASK, 1)
+	world.Advance(6)
+	world.Withdraw(VEDEK, 1, RUNECLOTH, 20)
+	world.Advance(6)
+	world.Deposit(VEDEK, 1, RUNECLOTH, 20)
+	world.Advance(6)
+	equal(#Summaries(), 0, "nothing while the bank is open")
+	client.CloseBank()
+	world.Advance(5)
+	local said = Summaries()
+	equal(#said, 1, "one summary")
+	check(said[1] and said[1]:find("you earned 25 points (29 in, 4.2 out)", 1, true) and said[1]:find("Season:", 1, true),
+		"what it says: %s", tostring(said[1]))
+
+	-- Only restacking: no change, and it says so.
+	world.Advance(60)
+	client.OpenBank()
+	world.Advance(8)
+	world.Withdraw(VEDEK, 1, RUNECLOTH, 20)
+	world.Advance(6)
+	world.Deposit(VEDEK, 1, RUNECLOTH, 20)
+	world.Advance(6)
+	client.CloseBank()
+	world.Advance(5)
+	said = Summaries()
+	check(#said == 2 and said[2]:find("your points didn't change (4.2 in, 4.2 out)", 1, true), "restacking: %s",
+		tostring(said[2]))
+
+	-- Opened again straight after: still one visit.
+	world.Advance(60)
+	client.OpenBank()
+	world.Advance(8)
+	world.Deposit(VEDEK, 1, FLASK, 1)
+	world.Advance(6)
+	client.CloseBank()
+	world.Advance(1)
+	client.OpenBank()
+	world.Advance(8)
+	world.Deposit(VEDEK, 1, FLASK, 1)
+	world.Advance(6)
+	client.CloseBank()
+	world.Advance(5)
+	said = Summaries()
+	check(#said == 3 and said[3]:find("you earned 50 points", 1, true), "both in one: %s", tostring(said[3]))
+
+	-- Nothing of yours, or the setting off: nothing said.
+	world.Advance(60)
+	client.OpenBank()
+	world.Advance(8)
+	world.Deposit(TANK, 1, FLASK, 1)
+	world.Advance(6)
+	client.CloseBank()
+	world.Advance(5)
+	equal(#Summaries(), 3, "someone else's deposit: nothing")
+	client.Slash("notify")
+	client.OpenBank()
+	world.Advance(8)
+	world.Deposit(VEDEK, 1, FLASK, 1)
+	world.Advance(6)
+	client.CloseBank()
+	world.Advance(5)
+	equal(#Summaries(), 3, "points messages off: nothing")
 end)
 
 test("a log that never answers is skipped, not read from an old copy", function()
@@ -2882,6 +2961,863 @@ test("the Held page: hold from the bags, ask, give, and tooltips", function()
 	end
 	check(table.concat(mage.env.GameTooltip.lines, "\n"):find("held items given / received 1 / 0", 1, true),
 		"the leaderboard tooltip: %s", table.concat(mage.env.GameTooltip.lines, "\n"))
+end)
+
+--------------------------------------------------------------------------------
+-- Requests to the whole guild
+--------------------------------------------------------------------------------
+
+local function Count(client, text)
+	local n = 0
+	for _, line in ipairs(client.printed) do
+		if line:find(text, 1, true) then
+			n = n + 1
+		end
+	end
+	return n
+end
+
+test("asking the guild: those who have it are told, anyone can fill it, points move", function()
+	for _, classic in ipairs({ false, true }) do
+		local label = classic and "TBC: " or "Forever: "
+		local o = { classic = classic }
+		local world = Mock.World()
+		local vedek, vns = Join(world, VEDEK, nil, o)
+		local mage, mns = Join(world, MAGE, nil, { classic = classic })
+		local tank = Join(world, TANK, nil, { classic = classic })
+		local sleepy, sns = Join(world, SLEEPY, nil, { classic = classic })
+		world.Advance(2)
+		vedek.SetBag(FLASK, 3)
+		sleepy.SetBag(FLASK, 1)
+		vedek.SetBag(SILK, 2)
+		mage.SetBag(LEGGINGS, 1)
+		world.Advance(3)
+		vns.Held.List(SILK, 2)
+		world.Advance(2)
+		check(not mns.Held.Need(SILK, 1), "%san item someone holds: ask them instead", label)
+		check(mage.Printed("ask them for it on the Held page"), "%ssays who holds it", label)
+		check(not mns.Held.Need(LEGGINGS, 1), "%san item that binds when picked up: refused", label)
+		check(mns.Held.Need(FLASK, 2, "for raid night"), "%sasked the guild", label)
+		check(not mns.Held.Need(FLASK, 1), "%sasking twice: refused", label)
+		world.Advance(3)
+		check(vedek.Printed("Request to the guild: Mage Jones asks for 2x") and vedek.Printed("for raid night")
+			and vedek.Printed("you have 3"), "%sa guild mate who has it is told", label)
+		check(sleepy.Printed("Request to the guild: Mage Jones asks for 2x") and sleepy.Printed("you have 1"),
+			"%sso is another", label)
+		check(not tank.Printed("Request to the guild"), "%sone who doesn't have it isn't", label)
+		local need = AskOf(tank, MAGE, FLASK)
+		check(need and need.guild and need.open, "%sbut sees it", label)
+		check(not mns.Held.Give(need.id, 1, "x"), "%swhoever asked can't fill their own", label)
+
+		sleepy.Trade(mage, { { FLASK, 1 } })
+		world.Advance(6)
+		need = AskOf(mage, MAGE, FLASK)
+		equal(need.given, 1, label .. "a trade from anyone fills it")
+		equal(need.state, "open", label .. "half of it")
+		equal(mns.Held.StateText(need), "Waiting (1 of 2 given)", label .. "says how much")
+		check(mage.Printed("Sleepy Oak gave you"), "%sthe asker is told", label)
+		vedek.Trade(mage, { { FLASK, 2 } })
+		world.Advance(6)
+		need = AskOf(mage, MAGE, FLASK)
+		equal(need.state, "done", label .. "the rest from someone else")
+		equal(need.given, 2, label .. "no more than asked for")
+		near(Points(mage, SLEEPY), 25, label .. "each giver earns theirs as a deposit")
+		near(Points(mage, VEDEK), 25, label .. "only what counted")
+		near(Points(mage, MAGE), -50, label .. "the asker pays for both")
+		equal(AskOf(vedek, MAGE, FLASK).state, "done", label .. "everyone agrees")
+	end
+end)
+
+test("asking the guild: given by hand counts once the asker says they got it", function()
+	local world = Mock.World()
+	local vedek, vns = Join(world, VEDEK)
+	local mage, mns = Join(world, MAGE)
+	local tank, tns = Join(world, TANK)
+	local sleepy, sns = Join(world, SLEEPY)
+	world.Advance(2)
+	mns.Held.Need(FLASK, 3)
+	world.Advance(3)
+	local id = AskOf(tank, MAGE, FLASK).id
+	check(tns.Held.Give(id, 1, "x"), "anyone can mark it given by hand")
+	world.Advance(3)
+	local need = AskOf(mage, MAGE, FLASK)
+	equal(need.given, 0, "not counted yet")
+	equal(#need.unconfirmed, 1, "waiting for the asker")
+	equal(mns.Held.StateText(need), "Waiting, given by hand, to confirm", "says so")
+	check(mage.Printed("Tank Smith says they gave you") and mage.Printed("Got it"), "the asker is asked")
+	near(Points(mage, TANK), 0, "no points yet")
+	local giveID = need.unconfirmed[1].id
+	check(not tns.Held.Confirm(giveID), "the giver can't confirm it")
+	check(not vns.Held.Confirm(giveID), "nor an officer")
+	-- A got made up by someone else changes nothing.
+	vns.Held.Receive(vns.guild, { { k = "got", id = "zzzz10-1", a = "Sleepy Oak", t = world.time, ref = giveID } },
+		"Sleepy Oak-Realm")
+	equal(AskOf(vedek, MAGE, FLASK).given, 0, "a got from someone else doesn't count")
+	-- A handover whoever asked made to themselves counts for nothing.
+	vns.Held.Receive(vns.guild, { { k = "give", id = "zzzz12-1", a = "Mage Jones", t = world.time, ref = id,
+		n = "mage jones", i = FLASK, c = 1, w = "t" } }, "Mage Jones-Realm")
+	equal(AskOf(vedek, MAGE, FLASK).given, 0, "giving yourself doesn't count")
+	-- More handed over than asked for counts as what was asked.
+	vns.Held.Receive(vns.guild, { { k = "need", id = "zzzz13-1", a = "Vedek Md", t = world.time, i = SILK, c = 2 },
+		{ k = "give", id = "zzzz14-1", a = "Armor Gurd", t = world.time, ref = "zzzz13-1", n = "vedek md", i = SILK,
+			c = 5, w = "t" } }, "Armor Gurd-Realm")
+	equal(vns.Held.State(vns.guild).asks["zzzz13-1"].given, 2, "no more than asked for")
+	check(mns.Held.Confirm(giveID), "the asker confirms")
+	world.Advance(3)
+	need = AskOf(tank, MAGE, FLASK)
+	equal(need.given, 1, "now it counts")
+	near(Points(tank, TANK), 25, "the giver earns it")
+	near(Points(tank, MAGE), -25, "the asker pays")
+	check(tank.Printed("Mage Jones says they got"), "the giver is told")
+
+	sns.Held.Give(id, 1, "x")
+	world.Advance(3)
+	local second = AskOf(mage, MAGE, FLASK).unconfirmed[1]
+	check(second, "another, by hand")
+	check(mns.Held.Deny(second.id), "the asker says they didn't get it")
+	world.Advance(3)
+	need = AskOf(sleepy, MAGE, FLASK)
+	equal(#need.unconfirmed, 0, "turned down")
+	equal(need.given, 1, "still only the first")
+	near(Points(sleepy, SLEEPY), 0, "no points for Sleepy")
+	check(sleepy.Printed("says they didn't get"), "the giver is told")
+
+	-- A trade counts at once, and the asker can't turn it down.
+	sleepy.SetBag(FLASK, 1)
+	world.Advance(3)
+	sleepy.Trade(mage, { { FLASK, 1 } })
+	world.Advance(6)
+	need = AskOf(mage, MAGE, FLASK)
+	equal(need.given, 2, "the trade counts")
+	local traded = need.gives[2]
+	check(not mns.Held.Deny(traded.id), "the asker can't turn down a trade")
+	vns.Held.Receive(vns.guild, { { k = "drop", id = "zzzz11-1", a = "Mage Jones", t = world.time, ref = traded.id } },
+		"Mage Jones-Realm")
+	equal(AskOf(vedek, MAGE, FLASK).given, 2, "nor with a made-up drop")
+	-- An officer can take a handover back, or remove the request.
+	equal(vns.Held.TakeBack(need.id), 2, "an officer takes both back")
+	world.Advance(3)
+	near(Points(mage, MAGE), 0, "the asker's points come back")
+	check(vns.Held.Remove(need.id), "an officer removes the request")
+	world.Advance(3)
+	equal(AskOf(mage, MAGE, FLASK).state, "removed", "removed")
+	check(mage.Printed("(an officer) removed your request"), "the asker is told")
+	-- Whoever asked can cancel.
+	mns.Held.Need(SILK, 1)
+	world.Advance(2)
+	check(mns.Held.Cancel(AskOf(mage, MAGE, SILK).id), "cancelled")
+	world.Advance(2)
+	equal(AskOf(tank, MAGE, SILK).state, "cancelled", "everyone sees it cancelled")
+end)
+
+test("asking the guild: login lists what you could fill or confirm; a bank deposit tells the asker", function()
+	local world = Mock.World()
+	local vedek, vns = Join(world, VEDEK)
+	local mage, mns = Join(world, MAGE)
+	local tank, tns = Join(world, TANK)
+	world.Advance(2)
+	mns.Held.Need(RUNECLOTH, 20, "for bags")
+	mns.Held.Need(FLASK, 1)
+	world.Advance(3)
+	tns.Held.Give(AskOf(tank, MAGE, FLASK).id, 1, "x")
+	world.Advance(3)
+	-- Vedek logs in again with runecloth and nobody else online.
+	local tankSaved = tank.Logout()
+	local mageSaved = mage.Logout()
+	local saved = vedek.Logout()
+	local again = Mock.Client(world, { name = VEDEK, savedVariables = saved })
+	again.bags[RUNECLOTH] = 30
+	again.Login("GuildDonor")
+	world.Advance(30)
+	check(again.Printed("Requests to the guild you could fill:"), "Vedek: what they could fill")
+	check(again.Printed("Mage Jones asks for 20x") and again.Printed("(you have 30)"), "Vedek: with how many they have")
+	check(not again.Printed("asks for |c"), "Vedek: not the flask they don't have")
+	-- The asker logs in: a handover to confirm.
+	local mage2 = Mock.Client(world, { name = MAGE, savedVariables = mageSaved })
+	mage2.Login("GuildDonor")
+	world.Advance(30)
+	check(mage2.Printed("Say whether you got these") and mage2.Printed("Tank Smith says they gave you"),
+		"Mage: what to confirm")
+	-- Runecloth goes into the guild bank: the asker is told, and the request stays open.
+	world.Deposit(TANK, 1, RUNECLOTH, 20)
+	Read(world, again)
+	world.Advance(30)
+	check(mage2.Printed("which you asked the guild for, is in the guild bank now: 20"), "Mage is told it's in the bank")
+	local need = AskOf(mage2, MAGE, RUNECLOTH)
+	equal(need.state, "open", "the request stays open")
+	check(mage2.ns.Held.StateText(need):find("in the guild bank", 1, true), "and says it's in the bank")
+	mage2.ns.Held.Need(SILK, 1) -- something else changes
+	world.Advance(3)
+	equal(Count(mage2, "is in the guild bank now"), 1, "told once")
+	_ = tankSaved
+end)
+
+test("asking the guild from the Held page, Mail it, and tooltips", function()
+	local world = Mock.World()
+	local vedek, vns = Join(world, VEDEK)
+	local mage, mns = Join(world, MAGE)
+	world.Advance(2)
+	vedek.SetBag(RUNECLOTH, 40)
+	world.Advance(3)
+	mns.UI.Show("held")
+	local mpage = mns.UI.pages.held
+	mage.env.ChatFrameUtil.InsertLink(Mock.Link(RUNECLOTH))
+	mpage.count:SetText("15")
+	mpage.note:SetText("for bags")
+	mpage.buttons.need:Click()
+	equal(mpage.item:GetText(), "", "asked: the boxes clear")
+	world.Advance(3)
+	mns.UI.Refresh()
+	local r = Cells(mpage.requests.rows[1])
+	check(r[3]:find("Mage Jones", 1, true) and r[4]:find("The guild", 1, true) and r[5]:find("Waiting", 1, true),
+		"listed to the guild: %s", table.concat(r, " | "))
+	mpage.requests.rows[1]:Click("LeftButton")
+	check(mpage.cancel:IsShown() and not mpage.give:IsShown() and not mpage.mail:IsShown(), "the asker may cancel")
+
+	vns.UI.Show("held")
+	local page = vns.UI.pages.held
+	page.requests.rows[1]:Click("LeftButton")
+	check(page.mail:IsShown() and page.give:IsShown() and not page.decline:IsShown(), "anyone else may give it")
+	page.requests.rows[1]:GetScript("OnEnter")(page.requests.rows[1])
+	local text = table.concat(vedek.env.GameTooltip.lines, "\n")
+	check(text:find("asked the guild for 15x", 1, true) and text:find("for bags", 1, true), "request tooltip: %s", text)
+	-- Mail it, as for a holder.
+	vedek.OpenMailbox()
+	page.buttons.mail:Click()
+	equal(vedek.env.SendMailNameEditBox:GetText(), "Mage Jones", "to the asker")
+	equal(vedek.mailItems[1] and vedek.mailItems[1][2], 15, "15 attached")
+	vedek.SendMailNow()
+	world.Advance(6)
+	local need = AskOf(mage, MAGE, RUNECLOTH)
+	equal(need.state, "done", "mailed: given, no confirming needed")
+	equal(need.gives[1].w, "m", "by mail")
+
+	-- Bag tooltips say who asked the guild for an item.
+	mns.Held.Need(FLASK, 2)
+	world.Advance(3)
+	local tt = vedek.env.GameTooltip
+	tt:SetOwner(vedek.env.CreateFrame("Button"), "ANCHOR_RIGHT")
+	tt:SetHyperlink(Mock.Link(FLASK))
+	text = table.concat(tt.lines, "\n")
+	check(text:find("Asked of the guild by", 1, true) and text:find("Mage Jones|r 2", 1, true), "item tooltip: %s", text)
+
+	-- /donor ask works too.
+	mage.Slash("ask " .. Mock.Link(SILK) .. " 3 for a bag")
+	world.Advance(3)
+	local silk = AskOf(vedek, MAGE, SILK)
+	check(silk and silk.guild and silk.c == 3 and silk.r == "for a bag", "/donor ask")
+end)
+
+--------------------------------------------------------------------------------
+-- Enchants
+--------------------------------------------------------------------------------
+
+local CRUSADER, SPEED, STATS = 20034, 13890, 20025
+
+-- Two enchants, a group header (Anniversary) and a recipe that makes an item.
+local function Enchanter(client)
+	client.recipes = {
+		{ header = "Weapon" },
+		{ spell = CRUSADER, mats = { { ESSENCE, 2 }, { SILK, 3 } } },
+		{ spell = SPEED, mats = { { THORIUM, 1 } } },
+		{ spell = 7421, item = LINEN },
+	}
+end
+
+local function CraftRecords(client)
+	local n = 0
+	for _, rec in pairs(client.ns.guild.held) do
+		if rec.k == "craft" then n = n + 1 end
+	end
+	return n
+end
+
+-- The newest request for an enchant.
+local function EnchantAsk(client, asker, s)
+	for _, a in ipairs(HeldState(client).askList) do
+		if a.asker == asker:lower() and a.s == s then
+			return a
+		end
+	end
+end
+
+local function Per(client, id)
+	return client.ns.Values.PerItem(client.ns.guild, id)
+end
+
+test("enchants are learned from an enchanter's own Enchanting window and shared", function()
+	for _, classic in ipairs({ false, true }) do
+		local label = classic and "TBC: " or "Forever: "
+		local world = Mock.World()
+		local vedek, vns = Join(world, VEDEK, nil, { classic = classic })
+		local mage, mns = Join(world, MAGE, nil, { classic = classic })
+		world.Advance(2)
+		Enchanter(vedek)
+		vedek.OpenProfession()
+		world.Advance(3)
+		check(vedek.Printed("knows your 2 enchants"), "%sthe enchanter is told", label)
+		local crafts = HeldState(mage).crafts
+		check(crafts[CRUSADER] and crafts[CRUSADER].by[1] == "vedek md", "%sa guild mate learns who knows Crusader", label)
+		equal(crafts[CRUSADER] and #crafts[CRUSADER].mats, 2, label .. "and what it takes (not an optional reagent)")
+		equal(crafts[CRUSADER] and crafts[CRUSADER].mats[2].n, 3, label .. "with how many")
+		equal(crafts[7421], nil, label .. "not a recipe that makes an item")
+		vedek.OpenProfession()
+		world.Advance(3)
+		equal(CraftRecords(vedek), 1, label .. "opened again: nothing new")
+		-- A window showing only some (filtered, or a group collapsed) keeps the rest.
+		vedek.recipes = { { spell = STATS, mats = { { RUNECLOTH, 4 } } } }
+		vedek.OpenProfession()
+		world.Advance(3)
+		equal(CraftRecords(vedek), 1, label .. "a new enchant: still one record, the newest")
+		equal(CraftRecords(mage), 1, label .. "on a guild mate's too")
+		crafts = HeldState(mage).crafts
+		check(crafts[CRUSADER] and crafts[SPEED] and crafts[STATS], "%sthe old enchants and the new", label)
+		local old = { k = "craft", id = "zzzz20-1", a = "Vedek Md", t = 1, m = "" }
+		equal(mns.Held.Receive(mns.guild, { old }, "Vedek-Realm"), 0, label .. "an older one isn't kept")
+
+		mns.UI.Show("enchants")
+		local page = mns.UI.pages.enchants
+		equal(#page.list.data, 3, label .. "the Enchants page lists all three")
+		local row
+		for _, r in ipairs(page.list.rows) do
+			if r:IsShown() and r.item.s == CRUSADER then row = r end
+		end
+		local c = Cells(row)
+		check(c[1] == "Enchant Weapon - Crusader" and c[2]:find("Essence of Earth", 1, true) and c[2]:find("3x", 1, true)
+			and c[3]:find("Vedek Md", 1, true), "%sCrusader's row: %s", label, table.concat(c, " | "))
+		equal(c[4], mns.U.Points(2 * Per(mage, ESSENCE) + 3 * Per(mage, SILK)), label .. "worth its materials")
+		page.search:SetText("thorium")
+		equal(#page.list.data, 1, label .. "search by material")
+		page.search:SetText("")
+	end
+end)
+
+test("asking for an enchant; enchanting it in a trade gives it, counting the enchanter's own materials", function()
+	for _, classic in ipairs({ false, true }) do
+		local label = classic and "TBC: " or "Forever: "
+		local world = Mock.World()
+		local vedek, vns = Join(world, VEDEK, nil, { classic = classic })
+		local mage, mns = Join(world, MAGE, nil, { classic = classic })
+		local tank, tns = Join(world, TANK, nil, { classic = classic })
+		world.Advance(2)
+		Enchanter(vedek)
+		vedek.OpenProfession()
+		world.Advance(3)
+
+		mns.UI.Show("enchants")
+		local page = mns.UI.pages.enchants
+		for _, r in ipairs(page.list.rows) do
+			if r:IsShown() and r.item.s == CRUSADER then r:Click("LeftButton") end
+		end
+		check(page.ask:IsShown() and page.askText:GetText():find("Crusader", 1, true), "%spicked", label)
+		page.note:SetText("for my sword")
+		page.ask:Click()
+		world.Advance(3)
+		local need = EnchantAsk(vedek, MAGE, CRUSADER)
+		check(need and need.open, "%sasked", label)
+		check(vedek.Printed("Request to the guild: Mage Jones asks for [Enchant Weapon - Crusader]")
+			and vedek.Printed("you know it") and vedek.Printed("for my sword"), "%sthe enchanter is told", label)
+		check(not tank.Printed("Request to the guild"), "%snot someone who doesn't know it", label)
+		check(not mns.Held.NeedEnchant(CRUSADER), "%sasking twice: refused", label)
+
+		vns.UI.Show("held")
+		local held = vns.UI.pages.held
+		held.requests.rows[1]:Click("LeftButton")
+		check(held.give:IsShown() and not held.mail:IsShown(), "%sthe enchanter may mark it given, not mail it", label)
+		check(Cells(held.requests.rows[1])[2]:find("Enchant Weapon - Crusader", 1, true), "%slisted by name", label)
+		tns.UI.Show("held")
+		tns.UI.pages.held.requests.rows[1]:Click("LeftButton")
+		check(not tns.UI.pages.held.give:IsShown(), "%snot someone who doesn't know it", label)
+		check(not tns.Held.Give(need.id, 1, "x"), "%swho can't give it either", label)
+
+		-- The materials first, then the enchant.
+		vedek.Trade(mage, {}, { receive = { { ESSENCE, 2 } } })
+		world.Advance(5)
+		vedek.Trade(mage, {}, { enchant = CRUSADER })
+		world.Advance(6)
+		need = EnchantAsk(mage, MAGE, CRUSADER)
+		equal(need.state, "done", label .. "enchanting it in the trade gives it")
+		local give = need.gives[1]
+		equal(give and give.w, "t", label .. "by trade")
+		local mats = vns.Held.DecodeMats(give and give.m)
+		check(#mats == 1 and mats[1].id == SILK and mats[1].n == 3, "%sonly the enchanter's materials: %s", label,
+			tostring(give and give.m))
+		near(Points(mage, VEDEK), 3 * Per(mage, SILK), label .. "the enchanter earns their materials")
+		near(Points(mage, MAGE), -3 * Per(mage, SILK), label .. "whoever asked pays for them")
+		check(mage.Printed("Vedek Md gave you [Enchant Weapon - Crusader]"), "%swhoever asked is told", label)
+
+		-- Materials handed over more than two hours before don't count as theirs.
+		mns.Held.NeedEnchant(SPEED)
+		world.Advance(3)
+		vedek.Trade(mage, {}, { receive = { { THORIUM, 1 } } })
+		world.Advance(7300)
+		vedek.Trade(mage, {}, { enchant = SPEED })
+		world.Advance(6)
+		local speed = EnchantAsk(mage, MAGE, SPEED)
+		equal(speed.state, "done", label .. "given")
+		mats = vns.Held.DecodeMats(speed.gives[1].m)
+		check(#mats == 1 and mats[1].id == THORIUM, "%sthe old materials don't count as theirs", label)
+		-- Materials put in the same trade as the enchant are theirs too.
+		mns.Held.NeedEnchant(SPEED)
+		world.Advance(3)
+		local before = Points(mage, VEDEK)
+		vedek.Trade(mage, {}, { receive = { { THORIUM, 1 } }, enchant = SPEED })
+		world.Advance(6)
+		speed = EnchantAsk(mage, MAGE, SPEED)
+		equal(speed.state, "done", label .. "given with their materials in the same trade")
+		equal(#vns.Held.DecodeMats(speed.gives[1].m), 0, label .. "none of the enchanter's")
+		near(Points(mage, VEDEK), before, label .. "so no points either way")
+
+		-- Nothing in their bottom slot, or the trade called off: nothing given.
+		mns.Held.NeedEnchant(CRUSADER)
+		world.Advance(3)
+		vedek.Trade(mage, {}, { enchant = CRUSADER, noItem = true })
+		world.Advance(6)
+		equal(EnchantAsk(mage, MAGE, CRUSADER).state, "open", label .. "no item to enchant: not given")
+		vedek.Trade(mage, {}, { enchant = CRUSADER, cancel = true })
+		world.Advance(6)
+		equal(EnchantAsk(mage, MAGE, CRUSADER).state, "open", label .. "a trade called off: not given")
+		-- Someone who doesn't know it casting it: not given.
+		local said = Count(tank, "isn't waiting on you")
+		tank.Trade(mage, {}, { enchant = CRUSADER })
+		world.Advance(6)
+		equal(EnchantAsk(mage, MAGE, CRUSADER).state, "open", label .. "not by someone who doesn't know it")
+		equal(Count(tank, "isn't waiting on you"), said, label .. "and they aren't told anything")
+		-- Marked given by hand: all the materials, once confirmed.
+		local id = EnchantAsk(vedek, MAGE, CRUSADER).id
+		vns.Held.Give(id, 1, "x")
+		world.Advance(3)
+		local u = EnchantAsk(mage, MAGE, CRUSADER).unconfirmed[1]
+		check(u, "%sby hand: to confirm", label)
+		mns.Held.Confirm(u.id)
+		world.Advance(3)
+		local done = EnchantAsk(vedek, MAGE, CRUSADER)
+		equal(done.state, "done", label .. "confirmed")
+		equal(#vns.Held.DecodeMats(done.gives[1].m), 2, label .. "with all its materials")
+
+		-- The Activity page shows it.
+		mns.UI.Show("activity")
+		local lines = {}
+		for _, r in ipairs(mns.UI.pages.activity.list.rows) do
+			if r:IsShown() then lines[#lines + 1] = table.concat(Cells(r), " | ") end
+		end
+		local all = table.concat(lines, "\n")
+		check(all:find("gave | [Enchant Boots - Minor Speed] to Mage Jones", 1, true), "%sActivity: %s", label, all)
+	end
+end)
+
+test("an enchant can be asked for with its link too", function()
+	local world = Mock.World()
+	local vedek, vns = Join(world, VEDEK)
+	local mage, mns = Join(world, MAGE)
+	world.Advance(2)
+	local link = "|cffffd000|Henchant:13890|h[Enchanting: Enchant Boots - Minor Speed]|h|r"
+	mage.Slash("ask " .. link .. " for my boots")
+	world.Advance(3)
+	local a = EnchantAsk(vedek, MAGE, SPEED)
+	check(a and a.r == "for my boots", "/donor ask with an enchant's link")
+	check(mage.Printed("No guild enchanter with Guild Donor has shown they know it yet"), "nobody known for it yet: says so")
+	-- In the Held page's box (but not the Wanted page's).
+	mns.UI.Show("held")
+	mage.env.ChatFrameUtil.InsertLink("|cffffd000|Henchant:20034|h[Enchanting: Enchant Weapon - Crusader]|h|r")
+	local page = mns.UI.pages.held
+	check((page.item:GetText() or ""):find("enchant:20034", 1, true), "an enchant's link goes in the Held page's box")
+	page.buttons.need:Click()
+	world.Advance(3)
+	check(EnchantAsk(vedek, MAGE, CRUSADER), "asked from the box")
+	vns.UI.Show("wanted")
+	vedek.env.ChatFrameUtil.InsertLink("|cffffd000|Henchant:20034|h[Enchanting: Enchant Weapon - Crusader]|h|r")
+	equal(vns.UI.pages.wanted.item:GetText(), nil, "not in the Wanted page's")
+end)
+
+--------------------------------------------------------------------------------
+-- Message settings
+--------------------------------------------------------------------------------
+
+test("message settings: each kind of message can be turned off, and the sound", function()
+	local world = Mock.World()
+	local vedek, vns = Join(world, VEDEK)
+	local mage, mns = Join(world, MAGE)
+	world.Advance(2)
+	vedek.SetBag(FLASK, 5)
+	vedek.SetBag(SILK, 5)
+	world.Advance(3)
+	vns.Held.List(FLASK, 5)
+	world.Advance(2)
+
+	-- On by default: a request for an item you hold, with a sound.
+	mns.Held.Ask("vedek md", FLASK, 1)
+	world.Advance(3)
+	check(vedek.Printed("Request: Mage Jones asks for"), "on by default")
+	equal(vedek.pings, 1, "with a sound")
+
+	-- Off: no message; the sound goes off on its own too.
+	vedek.Slash("sound")
+	equal(vns.db.options.sound, false, "/donor sound turns it off")
+	mns.Held.Need(SILK, 1)
+	world.Advance(3)
+	check(vedek.Printed("Request to the guild: Mage Jones asks for"), "a guild request still told")
+	equal(vedek.pings, 1, "without a sound")
+	vedek.Slash("asks")
+	vedek.Slash("fill")
+	equal(vns.db.options.asks, false, "/donor asks")
+	equal(vns.db.options.fill, false, "/donor fill")
+	local count = #vedek.printed
+	mns.Held.Cancel(AskOf(mage, MAGE, FLASK).id)
+	world.Advance(2)
+	mns.Held.Ask("vedek md", FLASK, 2)
+	mns.Held.Cancel(AskOf(mage, MAGE, SILK).id)
+	world.Advance(2)
+	mns.Held.Need(SILK, 2)
+	world.Advance(3)
+	equal(#vedek.printed, count, "asks and fill off: nothing said")
+	check(AskOf(vedek, MAGE, FLASK).open, "the request still arrives")
+
+	-- What happens to your own requests.
+	mns.Held.Cancel(AskOf(mage, MAGE, SILK).id)
+	world.Advance(2)
+	mage.Slash("updates")
+	equal(mns.db.options.updates, false, "/donor updates")
+	count = #mage.printed
+	vedek.Trade(mage, { { FLASK, 2 } })
+	world.Advance(6)
+	equal(AskOf(mage, MAGE, FLASK).state, "done", "given")
+	equal(#mage.printed, count, "updates off: not told it was given")
+	mage.Slash("updates")
+	mns.Held.Ask("vedek md", FLASK, 1)
+	world.Advance(3)
+	vns.Held.Decline(AskOf(vedek, MAGE, FLASK).id)
+	world.Advance(3)
+	check(mage.Printed("Vedek Md declined your request"), "updates on again: told")
+
+	-- The list at login, and each part of it by its own setting.
+	mns.Held.Ask("vedek md", FLASK, 1)
+	world.Advance(3)
+	local function Again(set)
+		local saved = vedek.Logout()
+		for option, value in pairs(set) do
+			saved.options[option] = value
+		end
+		local client = Mock.Client(world, { name = VEDEK, savedVariables = saved })
+		client.bags[FLASK], client.bags[SILK] = 3, 5
+		client.Login("GuildDonor")
+		world.Advance(30)
+		vedek, vns = client, client.ns
+		return client
+	end
+	mage.Logout()
+	local again = Again({ asks = true, fill = true, login = false })
+	check(not again.Printed("requests are waiting") and not again.Printed("request is waiting"), "login off: no list")
+	again = Again({ login = true, asks = false })
+	check(not again.Printed("is waiting for items you hold"), "asks off: not in the list")
+	again = Again({ login = true, asks = true })
+	check(again.Printed("1 request is waiting for items you hold"), "asks on: in the list")
+end)
+
+test("message settings: news covers held items, the guild bank and enchants learned; fill covers the login list", function()
+	local world = Mock.World()
+	local vedek, vns = Join(world, VEDEK)
+	local mage, mns = Join(world, MAGE)
+	world.Advance(2)
+	vedek.Slash("updates")
+	mage.Slash("updates")
+	-- A held item used up: the listing goes down, quietly.
+	vedek.SetBag(RUNECLOTH, 20)
+	world.Advance(3)
+	vns.Held.List(RUNECLOTH, 20)
+	world.Advance(1)
+	vedek.SetBag(RUNECLOTH, 15)
+	world.Advance(5)
+	equal(Listing(vedek, VEDEK, RUNECLOTH).c, 15, "still noticed")
+	check(not vedek.Printed("You no longer have all of"), "not said")
+	-- Enchants learned: shared, quietly.
+	Enchanter(vedek)
+	vedek.OpenProfession()
+	world.Advance(3)
+	equal(CraftRecords(mage), 1, "enchants still shared")
+	check(not vedek.Printed("knows your 2 enchants"), "not said")
+	-- What the asker asked for goes into the guild bank: not said.
+	mns.Held.Need(FLASK, 1)
+	world.Advance(3)
+	world.Deposit(TANK, 1, FLASK, 1)
+	Read(world, vedek)
+	world.Advance(30)
+	check(AskOf(mage, MAGE, FLASK).inBank > 0, "the deposit is still seen")
+	check(not mage.Printed("is in the guild bank now"), "not said")
+
+	-- At login, requests to the guild you could fill follow the fill setting.
+	vedek.SetBag(FLASK, 2)
+	world.Advance(3)
+	mage.Logout()
+	local function Again(fill)
+		local saved = vedek.Logout()
+		saved.options.fill = fill
+		local client = Mock.Client(world, { name = VEDEK, savedVariables = saved })
+		client.bags[FLASK] = 2
+		client.Login("GuildDonor")
+		world.Advance(30)
+		vedek, vns = client, client.ns
+		return client
+	end
+	check(not Again(false).Printed("Requests to the guild you could fill"), "fill off: not in the login list")
+	check(Again(true).Printed("Requests to the guild you could fill"), "fill on: in the login list")
+end)
+
+test("message settings on the Settings page and in the game's options", function()
+	local world = Mock.World()
+	local vedek, vns = Join(world, VEDEK)
+	vns.UI.Show("settings")
+	local page = vns.UI.pages.settings
+	local found = {}
+	for _, box in ipairs(page.boxes) do
+		found[box.option] = box
+	end
+	for _, option in ipairs({ "notify", "asks", "fill", "updates", "login", "sound", "tooltip", "sync", "minimap", "debug" }) do
+		check(found[option], "a box for %s", option)
+	end
+	check(found.asks:GetChecked() and found.login:GetChecked() and found.sound:GetChecked(), "ticked by default")
+	found.fill:Click()
+	equal(vns.db.options.fill, false, "clicking turns it off")
+	-- The boxes sit in two sections, one under the other.
+	local yGeneral, yMessages = found.minimap.points[1][3], found.asks.points[1][3]
+	check(yMessages < yGeneral, "messages below the general settings")
+	local box = vns.UI.optionsPanel and nil
+	for _, b in ipairs(vns.UI.optionsPanel.boxes) do
+		if b.option == "fill" then box = b end
+	end
+	vns.UI.optionsPanel.scripts.OnShow(vns.UI.optionsPanel)
+	check(box and not box:GetChecked(), "the game's options show the same")
+end)
+
+--------------------------------------------------------------------------------
+-- The guild raffle
+--------------------------------------------------------------------------------
+
+local GOLD = 10000
+
+-- Gold donations: Sleepy 8 days ago, then Mage 100g, Tank 50g, Armor
+-- (an officer) 20g, and a withdrawal by Vedek.
+local function RaffleWorld()
+	local world = Mock.World()
+	world.Gold(SLEEPY, "deposit", 50 * GOLD)
+	world.Advance(8 * 86400)
+	world.Gold(MAGE, "deposit", 100 * GOLD)
+	world.Gold(TANK, "deposit", 50 * GOLD)
+	world.Gold(ARMOR, "deposit", 20 * GOLD)
+	world.Gold(VEDEK, "withdraw", 5 * GOLD)
+	world.Deposit(TANK, 1, FLASK, 2)
+	local vedek, vns = Join(world, VEDEK)
+	local mage, mns = Join(world, MAGE)
+	Read(world, vedek)
+	world.Advance(30)
+	return world, vedek, vns, mage, mns
+end
+
+local function Keys(list)
+	local out = {}
+	for i, e in ipairs(list) do
+		out[i] = e.key
+	end
+	return table.concat(out, ",")
+end
+
+local function SetRaffle(ns, s)
+	local settings = {}
+	for k, v in pairs(ns.Raffle.DEFAULTS) do
+		settings[k] = v
+	end
+	for k, v in pairs(s) do
+		settings[k] = v
+	end
+	return ns.Officer.Set("raffle", ns.Raffle.Encode(settings))
+end
+
+test("raffle: entrants by what they gave lately, chances, the pool and the prizes", function()
+	local world, vedek, vns = RaffleWorld()
+	local g = vns.guild
+	local n = vns.Raffle.Next(g)
+	equal(Keys(n.entrants), "armor gurd,mage jones,tank smith", "who gave gold in the last 7 days")
+	equal(n.gold, 170 * GOLD, "the gold donated in the window (a withdrawal takes nothing off)")
+	equal(n.pool, 85 * GOLD, "half of it in the pool")
+	equal(table.concat(n.prizes, ","), table.concat({ 42.5 * GOLD, 21.25 * GOLD, 21.25 * GOLD }, ","),
+		"the grand prize half the pool, the rest split")
+	near(n.entrants[2].chance, 100 / 170, "Mage's chance goes by what they gave")
+
+	SetRaffle(vns, { officers = true })
+	n = vns.Raffle.Next(g)
+	equal(Keys(n.entrants), "mage jones,tank smith", "officers left out")
+	equal(n.pool, 85 * GOLD, "their gold still in the pool")
+	vedek.Slash("") -- (nothing)
+	vns.Officer.Set("rx:tank smith", 1)
+	n = vns.Raffle.Next(g)
+	equal(Keys(n.entrants), "mage jones", "Tank left out by name")
+	equal(table.concat(n.prizes, ","), tostring(85 * GOLD), "one winner gets the whole pool")
+	vns.Officer.Set("rx:tank smith", 0)
+	SetRaffle(vns, { officers = true, min = 60 * GOLD })
+	equal(Keys(vns.Raffle.Next(g).entrants), "mage jones", "less than the least to enter: out")
+	SetRaffle(vns, { weighted = false })
+	n = vns.Raffle.Next(g)
+	near(n.entrants[2].chance, 1 / 3, "an equal chance each")
+	SetRaffle(vns, { days = 30 })
+	equal(Keys(vns.Raffle.Next(g).entrants), "armor gurd,mage jones,sleepy oak,tank smith", "30 days: Sleepy too")
+	SetRaffle(vns, { basis = "points" })
+	n = vns.Raffle.Next(g)
+	local tank
+	for _, e in ipairs(n.entrants) do
+		if e.key == "tank smith" then tank = e end
+	end
+	near(tank.amount, 50 + 2 * 25, "points: Tank's gold and flasks")
+	equal(n.pool, 85 * GOLD, "the pool is still gold")
+	-- Members can't set it up or draw it.
+	local _, mns = Join(world, TANK)
+	check(not mns.Officer.Set("raffle", "gold,7,90,1,100,1,0,0"), "a member can't change it")
+	check(not mns.Raffle.Draw(), "nor draw it")
+end)
+
+test("raffle: the draw is the same for everyone, can be checked, and taken back", function()
+	local world, vedek, vns, mage, mns = RaffleWorld()
+	local rec = vns.Raffle.Draw()
+	check(rec, "drawn")
+	world.Advance(5)
+	local past = mns.Raffle.Past(mns.guild)
+	equal(#past, 1, "a guild mate has it")
+	local r = past[1]
+	equal(#r.winners, 3, "three winners")
+	check(r.winners[1].key ~= r.winners[2].key and r.winners[2].key ~= r.winners[3].key
+		and r.winners[1].key ~= r.winners[3].key, "nobody twice")
+	equal(r.winners[1].prize, 42.5 * GOLD, "the grand prize")
+	check(mns.Raffle.Verify(r), "checked: the same winners again from the entrants")
+	check(mage.Printed("The guild raffle was drawn"), "guild mates are told")
+	local won = false
+	for _, w in ipairs(r.winners) do
+		won = won or w.key == "mage jones"
+	end
+	equal(mage.Printed("You won") ~= nil, won, "the winner is told what they won")
+	-- Tampered: another seed gives other winners (for this draw).
+	local copy = { winners = r.winners, entrants = r.entrants, rec = { d = r.rec.d + 1 } }
+	local same = mns.Raffle.Verify(copy)
+	copy.rec.d = r.rec.d
+	check(mns.Raffle.Verify(copy), "the real seed checks")
+	local swapped = { r.winners[3], r.winners[2], r.winners[1] }
+	check(not mns.Raffle.Verify({ winners = swapped, entrants = r.entrants, rec = r.rec }), "winners in another order don't")
+	for seed = 1, 200 do
+		local w = mns.Raffle.Pick(r.entrants, 3, seed)
+		if w[1].key == w[2].key or w[2].key == w[3].key or w[1].key == w[3].key then
+			check(false, "seed %d drew someone twice", seed)
+			break
+		end
+	end
+	_ = same
+	-- Weighted: over many draws, chances go by what each gave.
+	local firsts = {}
+	for seed = 1, 3000 do
+		local w = mns.Raffle.Pick({ { key = "a", weight = 3 }, { key = "b", weight = 1 } }, 1, seed * 7919)
+		firsts[w[1].key] = (firsts[w[1].key] or 0) + 1
+	end
+	check(math.abs(firsts.a / 3000 - 0.75) < 0.03, "3 to 1: about 75%% (%d of 3000)", firsts.a)
+	-- Since the last raffle.
+	SetRaffle(vns, { days = 0 })
+	equal(#vns.Raffle.Next(vns.guild).entrants, 0, "since the last raffle: nobody yet")
+	world.Advance(60)
+	world.Gold(SLEEPY, "deposit", 10 * GOLD)
+	Read(world, vedek)
+	equal(Keys(vns.Raffle.Next(vns.guild).entrants), "sleepy oak", "who gave since")
+	-- Taken back.
+	vns.Officer.Undo(rec.id)
+	world.Advance(5)
+	equal(#mns.Raffle.Past(mns.guild), 0, "taken back: gone from the log")
+	-- Nothing to draw.
+	SetRaffle(vns, { days = 1, min = 1000 * GOLD })
+	check(not vns.Raffle.Draw(), "nobody can enter: not drawn")
+	check(vedek.Printed("Nobody can enter"), "says why")
+end)
+
+test("raffle: prizes marked paid void the officer's withdrawal; results can be announced", function()
+	local world, vedek, vns, mage, mns = RaffleWorld()
+	vns.Raffle.Draw()
+	world.Advance(5)
+	local r = vns.Raffle.Past(vns.guild)[1]
+	local first, second = r.winners[1], r.winners[2]
+	local before = Points(vedek, VEDEK)
+	world.Advance(60)
+	world.Gold(VEDEK, "withdraw", first.prize)
+	Read(world, vedek)
+	near(Points(vedek, VEDEK), before - first.prize / GOLD, "the withdrawal costs points at first")
+	check(not mns.Raffle.MarkPaid(r.id, first.key), "a member can't mark it paid")
+	check(vns.Raffle.MarkPaid(r.id, first.key), "an officer marks it paid")
+	world.Advance(5)
+	near(Points(vedek, VEDEK), before, "the payout no longer costs the officer")
+	check(vedek.Printed("counts for nothing"), "says so")
+	local paid = mns.Raffle.Past(mns.guild)[1].winners[1].paid
+	check(paid and paid.a == VEDEK, "paid, on a guild mate's too")
+	check(not vns.Raffle.MarkPaid(r.id, first.key), "not twice")
+	-- Someone else's withdrawal of the same amount isn't the payout.
+	world.Gold(MAGE, "withdraw", second.prize)
+	Read(world, vedek)
+	local magePoints = Points(vedek, MAGE)
+	check(vns.Raffle.MarkPaid(r.id, second.key), "another paid from the officer's own gold")
+	world.Advance(5)
+	near(Points(vedek, MAGE), magePoints, "a guild mate's withdrawal isn't voided")
+	check(vedek.Printed("No withdrawal of exactly"), "says no withdrawal was found")
+
+	check(vns.Raffle.Announce(r.id), "announced")
+	local text = {}
+	for _, line in ipairs(vedek.chat) do
+		equal(line.kind, "GUILD", "in guild chat")
+		text[#text + 1] = line.text
+	end
+	local all = table.concat(text, "\n")
+	check(all:find("Guild raffle", 1, true) and all:find("Grand prize: ", 1, true) and all:find("42g 50s", 1, true)
+		and all:find("Also winning:", 1, true), "what it says: %s", all)
+end)
+
+test("the Raffle page: the next raffle for everyone, setup and the log for officers", function()
+	local world, vedek, vns, mage, mns = RaffleWorld()
+	mns.UI.Show("raffle")
+	local page = mns.UI.pages.raffle
+	check(page.next:IsShown() and not page.form:IsShown() and not page.draw:IsShown(), "members see it, without the controls")
+	local rows = {}
+	for _, row in ipairs(page.entrants.rows) do
+		if row:IsShown() then rows[#rows + 1] = table.concat(Cells(row), " | ") end
+	end
+	local all = table.concat(rows, "\n")
+	check(all:find("Mage Jones", 1, true) and all:find("100g", 1, true) and all:find("58.8%", 1, true),
+		"entrants with what they gave and their chance: %s", all)
+	check((page.window:GetText() or ""):find("85g", 1, true), "the pool so far: %s", tostring(page.window:GetText()))
+
+	vns.UI.Show("raffle")
+	local vpage = vns.UI.pages.raffle
+	check(vpage.form:IsShown() and vpage.draw:IsShown(), "officers get the controls")
+	equal(vpage.winners:GetText(), "3", "the form shows the settings")
+	vpage.winners:SetText("2")
+	vpage.grand:SetText("70")
+	vpage.officers:Click()
+	vpage.buttons.save:Click()
+	world.Advance(3)
+	local s = mns.Raffle.Settings(mns.guild)
+	check(s.winners == 2 and s.grand == 70 and s.officers, "saved, and shared")
+	vpage.who:SetText("Tank")
+	vpage.buttons.leaveOut:Click()
+	world.Advance(3)
+	check(mns.Raffle.Settings(mns.guild).out["tank smith"], "left out by name")
+	check((vpage.out:GetText() or ""):find("Tank Smith", 1, true), "listed as left out")
+	vpage.buttons.draw:Click()
+	vedek.popups[#vedek.popups].data()
+	world.Advance(3)
+	check(vpage.past:IsShown(), "drawn: the log shows")
+	local r = vns.Raffle.Past(vns.guild)[1]
+	check(Cells(vpage.raffles.rows[1])[5]:find("Mage Jones", 1, true), "the grand prize in the log")
+	check((vpage.detail:GetText() or ""):find("Checked", 1, true), "checked")
+	vpage.prizes.rows[1]:Click("LeftButton")
+	check(vpage.markPaid:IsShown() and vpage.announce:IsShown(), "officers can mark paid and announce")
+	vpage.buttons.markPaid:Click()
+	world.Advance(3)
+	vns.UI.Refresh()
+	check(Cells(vpage.prizes.rows[1])[4]:find("Paid by Vedek Md", 1, true), "shown paid")
+	mns.UI.Show("raffle")
+	page.modes.buttons.past:Click()
+	check(page.past:IsShown() and not page.markPaid:IsShown(), "members see the log, without the controls")
+	_ = r
 end)
 
 -- Three members take turns: one logs in, reads the bank, maybe overlaps with

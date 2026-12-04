@@ -393,12 +393,14 @@ local function CreateMain()
 	main.status:SetPoint("TOPRIGHT", -36, -16)
 
 	local tabs = {
-		{ value = "board", text = L["Leaderboard"], width = 104 },
-		{ value = "activity", text = L["Activity"], width = 104 },
-		{ value = "wanted", text = L["Wanted"], width = 104 },
-		{ value = "bank", text = L["Bank"], width = 104 },
-		{ value = "held", text = L["Held"], width = 104 },
-		{ value = "officer", text = L["Officer"], width = 104 },
+		{ value = "board", text = L["Leaderboard"], width = 100 },
+		{ value = "activity", text = L["Activity"], width = 80 },
+		{ value = "wanted", text = L["Wanted"], width = 76 },
+		{ value = "bank", text = L["Bank"], width = 64 },
+		{ value = "held", text = L["Held"], width = 64 },
+		{ value = "enchants", text = L["Enchants"], width = 84 },
+		{ value = "raffle", text = L["Raffle"], width = 70 },
+		{ value = "officer", text = L["Officer"], width = 76 },
 	}
 	main.tabs = Choices(main, tabs, function(value) UI.Show(value) end)
 	main.tabs.first:SetPoint("TOPLEFT", 14, -36)
@@ -654,7 +656,24 @@ local function CreateActivity()
 	page.list.onEnter = function(row, a)
 		local g = Guild()
 		GameTooltip:SetOwner(row, "ANCHOR_RIGHT")
-		if a.held then
+		if a.held and a.held.s then
+			-- An enchant: what it took from the enchanter.
+			if GameTooltip.SetSpellByID then
+				GameTooltip:SetSpellByID(a.held.s)
+			end
+			GameTooltip:AddLine(" ")
+			GameTooltip:AddLine(L["%s enchanted for %s, %s."]:format(ns.Stats.DisplayName(g, a.held.holder),
+				ns.Stats.DisplayName(g, a.held.asker), ns.Held.HOW_TEXT[a.held.w] or ""), 1, 1, 1, true)
+			local mats = ns.Held.DecodeMats(a.held.m)
+			GameTooltip:AddLine(#mats > 0 and L["The enchanter's materials: %s"]:format(ns.Held.MatsText(mats))
+				or L["The materials were all supplied by whoever asked."], 0.7, 0.7, 0.7, true)
+			GameTooltip:AddLine(tostring(date("%b %d %H:%M", a.t)), 0.7, 0.7, 0.7)
+			if ns.Officer.PlayerIsOfficer(g) then
+				GameTooltip:AddLine(L["Right-click to take it back."], 0.5, 0.5, 0.5)
+			end
+			GameTooltip:Show()
+			return
+		elseif a.held then
 			GameTooltip:SetHyperlink("item:" .. a.e.i)
 			GameTooltip:AddLine(" ")
 			GameTooltip:AddLine(L["%s gave %s to %s from their bags, %s."]:format(ns.Stats.DisplayName(g, a.held.holder),
@@ -773,19 +792,28 @@ local function RefreshActivity(page)
 		c[2]:SetText(U.Color(dim or U.ClassColor(ns.Roster.Class(a.member)), U.Who(e.n)))
 		if a.held then
 			c[3]:SetText(e.k == "d" and L["gave"] or L["received"])
-			c[4]:SetText((e.k == "d" and L["%s to %s"] or L["%s from %s"]):format(ns.Stats.WhatText(e, a.tab),
-				ns.Stats.DisplayName(g, a.other)))
+			c[4]:SetText((e.k == "d" and L["%s to %s"] or L["%s from %s"]):format(
+				a.held.s and ns.Held.Thing(a.held) or ns.Stats.WhatText(e, a.tab), ns.Stats.DisplayName(g, a.other)))
 		else
 			c[3]:SetText(U.Color(dim, ActionText(e, a.tab)))
 			c[4]:SetText(void and U.Color(GREY, ns.Stats.WhatText(e, a.tab):gsub("|c%x%x%x%x%x%x%x%x", ""):gsub("|r", ""))
 				or ns.Stats.WhatText(e, a.tab))
 		end
-		if e.i and row.icon then
-			row.icon:SetTexture(U.ItemIcon(e.i))
+		if (e.i or e.s) and row.icon then
+			row.icon:SetTexture(e.s and ns.Held.EnchantIcon(e.s) or U.ItemIcon(e.i))
 			row.icon:SetDesaturated(void and true or false)
 		end
 		c[5]:SetText(U.Color(dim, ns.Stats.TabName(a.tab)))
-		local points, loading = ns.Stats.EventPoints(g, e, a.tab, st)
+		local points, loading
+		if a.held then
+			-- What it is worth, taken off in part (the withdrawal share) for whoever received it.
+			points, loading = ns.Held.GiveValue(g, a.held)
+			if e.k == "w" then
+				points = -points * st.wfac
+			end
+		else
+			points, loading = ns.Stats.EventPoints(g, e, a.tab, st)
+		end
 		if void then
 			c[6]:SetText(U.Color(GREY, L["void"]))
 		elseif loading then
@@ -1015,6 +1043,39 @@ local function AddHeldLines(tooltip, g, listing)
 			tooltip:AddDoubleLine(HeldName(g, a.asker), L["asks for %d"]:format(a.c - a.given), 1, 1, 1, 1, 1, 1)
 		end
 	end
+end
+
+-- An enchant's tooltip: its spell, then what extra adds.
+local function EnchantTooltip(owner, s, extra)
+	GameTooltip:SetOwner(owner, "ANCHOR_RIGHT")
+	if not (GameTooltip.SetSpellByID and pcall(GameTooltip.SetSpellByID, GameTooltip, s)) then
+		GameTooltip:AddLine(ns.Held.EnchantName(s), 1, 1, 1)
+	end
+	if extra then
+		extra(GameTooltip)
+	end
+	GameTooltip:Show()
+end
+
+-- What an enchant takes, what that is worth, and who knows it.
+local function AddEnchantLines(tooltip, g, s)
+	local craft = ns.Held.State(g).crafts[s]
+	tooltip:AddLine(" ")
+	if not craft then
+		tooltip:AddLine(L["No guild enchanter with Guild Donor has shown they know it yet."], 0.7, 0.7, 0.7, true)
+		return
+	end
+	tooltip:AddLine(L["Materials"], 1, 0.82, 0)
+	for _, m in ipairs(craft.mats) do
+		tooltip:AddDoubleLine(ns.Held.ItemText(m.id), tostring(m.n), 1, 1, 1, 1, 1, 1)
+	end
+	tooltip:AddDoubleLine(L["Worth"], L["%s points"]:format(U.Points(ns.Held.MatsValue(g, craft.mats))),
+		0.7, 0.7, 0.7, 1, 1, 1)
+	local names = {}
+	for i, who in ipairs(craft.by) do
+		names[i] = HeldName(g, who)
+	end
+	tooltip:AddLine(L["Known by %s"]:format(table.concat(names, ", ")), 0.7, 0.7, 0.7, true)
 end
 
 -- Who put an item in (ns.Stats.Depositors): names in class colours.
@@ -1512,13 +1573,27 @@ end
 -- options
 --------------------------------------------------------------------------------
 
+-- Sections of { option, label }.
 local SETTINGS = {
-	{ "tooltip", L["Show points on item tooltips, and who put guild bank items in"] },
-	{ "notify", L["Tell me the points my deposits earn and when I reach a new tier"] },
-	{ "sync", L["Share records and the bank's contents with guild mates who use Guild Donor"] },
-	{ "minimap", L["Show the minimap button"] },
-	{ "debug", L["Debug messages in chat"] },
+	{
+		title = L["General"],
+		{ "tooltip", L["Show points on item tooltips, and who put guild bank items in"] },
+		{ "sync", L["Share records and the bank's contents with guild mates who use Guild Donor"] },
+		{ "minimap", L["Show the minimap button"] },
+		{ "debug", L["Debug messages in chat"] },
+	},
+	{
+		title = L["Messages in chat"],
+		{ "notify", L["Tell me the points my deposits earn and when I reach a new tier"] },
+		{ "asks", L["Tell me when someone asks for an item I hold"] },
+		{ "fill", L["Tell me about requests to the guild I could fill (items I have, enchants I know)"] },
+		{ "updates", L["Tell me what happens to my requests, held items and handovers"] },
+		{ "login", L["When I log in, list what's waiting on me"] },
+		{ "sound", L["Play a sound with request messages"] },
+		{ "raffle", L["Tell me when a guild raffle is drawn, and what I won"] },
+	},
 }
+local SETTING_ROW, SETTING_TITLE = 28, 24
 
 -- Turns an option on or off, with what goes with it.
 function UI.SetOption(option, value)
@@ -1531,23 +1606,34 @@ function UI.SetOption(option, value)
 	ns.Fire("OPTIONS")
 end
 
+-- The checkboxes, section by section from (x, y); returns them, a refresh,
+-- and how tall they are.
 local function SettingsBoxes(parent, x, y)
 	local boxes = {}
-	for i, entry in ipairs(SETTINGS) do
-		local option = entry[1]
-		local box = Check(parent, entry[2], function(checked)
-			UI.SetOption(option, checked)
-		end)
-		box:SetPoint("TOPLEFT", x, y - (i - 1) * 30)
-		box.option = option
-		boxes[i] = box
+	local top = y
+	for _, section in ipairs(SETTINGS) do
+		local title = Text(parent, "GameFontNormal")
+		title:SetPoint("TOPLEFT", x + 2, top)
+		title:SetText(section.title)
+		top = top - SETTING_TITLE
+		for _, entry in ipairs(section) do
+			local option = entry[1]
+			local box = Check(parent, entry[2], function(checked)
+				UI.SetOption(option, checked)
+			end)
+			box:SetPoint("TOPLEFT", x, top)
+			box.option = option
+			boxes[#boxes + 1] = box
+			top = top - SETTING_ROW
+		end
+		top = top - 8
 	end
 	local function Refresh()
 		for _, box in ipairs(boxes) do
 			box:SetChecked(ns.db.options[box.option] and true or false)
 		end
 	end
-	return boxes, Refresh
+	return boxes, Refresh, y - top
 end
 
 local function CreateSettings()
@@ -1555,11 +1641,12 @@ local function CreateSettings()
 	local heading = Text(page, "GameFontNormalLarge")
 	heading:SetPoint("TOPLEFT", 2, -4)
 	heading:SetText(L["Settings"])
-	page.boxes, page.refresh = SettingsBoxes(page, 0, -34)
+	local height
+	page.boxes, page.refresh, height = SettingsBoxes(page, 0, -32)
 	local note = Text(page, "GameFontDisableSmall")
-	note:SetPoint("TOPLEFT", 4, -34 - #SETTINGS * 30 - 10)
+	note:SetPoint("TOPLEFT", 4, -32 - height - 2)
 	note:SetWidth(WIDTH - 40)
-	note:SetText(L["These are also in the game's options, under AddOns, and as /donor tooltip, notify, share, minimap and debug."])
+	note:SetText(L["These are also in the game's options, under AddOns, and as /donor tooltip, share, minimap, debug, notify, asks, fill, updates, login and sound. Replies to what you do yourself always show."])
 	return page
 end
 
@@ -1579,12 +1666,12 @@ local function RegisterOptions()
 	local heading = Text(panel, "GameFontNormalLarge")
 	heading:SetPoint("TOPLEFT", 16, -16)
 	heading:SetText(Title())
-	local boxes, refresh = SettingsBoxes(panel, 14, -50)
+	local boxes, refresh, height = SettingsBoxes(panel, 14, -50)
 	panel.boxes = boxes
 	panel:SetScript("OnShow", refresh)
 	ns.On("OPTIONS", refresh)
 	local open = Button(panel, L["Open Guild Donor"], 140)
-	open:SetPoint("TOPLEFT", 16, -50 - #SETTINGS * 30 - 12)
+	open:SetPoint("TOPLEFT", 16, -50 - height - 4)
 	open:SetScript("OnClick", function() UI.Show() end)
 	if Settings and Settings.RegisterCanvasLayoutCategory and Settings.RegisterAddOnCategory then
 		local category = Settings.RegisterCanvasLayoutCategory(panel, "Guild Donor")
@@ -1639,7 +1726,7 @@ local function CreateHeld()
 	page.intro = Text(page, "GameFontHighlightSmall")
 	page.intro:SetPoint("TOPLEFT", 2, -4)
 	page.intro:SetWidth(WIDTH - 40)
-	page.intro:SetText(L["Items guild mates keep in their own bags for the guild. Click one to ask for it; a trade or mail from its holder marks your request given."])
+	page.intro:SetText(L["Items guild mates keep in their own bags for the guild: click one to ask for it. For anything else, ask the whole guild below. A trade or mail marks a request given."])
 
 	page.list = List(page, {
 		{ title = L["Item"], width = 250 },
@@ -1725,21 +1812,38 @@ local function CreateHeld()
 	page.requests:SetPoint("TOPLEFT", 0, -204)
 	page.requests.onEnter = function(row, a)
 		local g = Guild()
-		ItemIDTooltip(row, a.i, function(tooltip)
+		local Show = a.s and EnchantTooltip or ItemIDTooltip
+		Show(row, a.s or a.i, function(tooltip)
 			tooltip:AddLine(" ")
-			tooltip:AddLine(L["%s asked %s for %s"]:format(HeldName(g, a.asker), HeldName(g, a.holder),
-				ns.Held.ItemText(a.i, a.c)), 1, 0.82, 0, true)
+			if a.guild then
+				tooltip:AddLine(L["%s asked the guild for %s"]:format(HeldName(g, a.asker), ns.Held.Thing(a)),
+					1, 0.82, 0, true)
+			else
+				tooltip:AddLine(L["%s asked %s for %s"]:format(HeldName(g, a.asker), HeldName(g, a.holder),
+					ns.Held.ItemText(a.i, a.c)), 1, 0.82, 0, true)
+			end
 			if a.r then
 				tooltip:AddLine(a.r, 1, 1, 1, true)
 			end
 			tooltip:AddDoubleLine(L["Asked"], date("%b %d %H:%M", a.t), 0.7, 0.7, 0.7, 1, 1, 1)
 			for _, give in ipairs(a.gives) do
-				tooltip:AddDoubleLine(L["Given: %d %s"]:format(give.c, ns.Held.HOW_TEXT[give.w] or ""),
+				tooltip:AddDoubleLine(L["Given: %d %s"]:format(give.c, ns.Held.HOW_TEXT[give.w] or "")
+					.. (a.guild and (" " .. L["by %s"]:format(HeldName(g, give.holder))) or ""),
 					date("%b %d %H:%M", give.t), 0.4, 1, 0.4, 1, 1, 1)
+			end
+			for _, u in ipairs(a.unconfirmed or {}) do
+				tooltip:AddDoubleLine(L["%s says they gave %d by hand, to confirm"]:format(HeldName(g, u.giver), u.c),
+					date("%b %d %H:%M", u.t), 1, 0.82, 0, 1, 1, 1)
+			end
+			if (a.inBank or 0) > 0 then
+				tooltip:AddLine(L["%d put in the guild bank since it was asked for."]:format(a.inBank), 0.7, 0.7, 0.7, true)
 			end
 			tooltip:AddDoubleLine(L["State"], ns.Held.StateText(a), 0.7, 0.7, 0.7, 1, 1, 1)
 			if a.closedBy and a.state ~= "done" then
 				tooltip:AddLine(L["By %s%s"]:format(a.closedBy, a.note and (": " .. a.note) or ""), 0.7, 0.7, 0.7, true)
+			end
+			if a.s then
+				AddEnchantLines(tooltip, g, a.s)
 			end
 		end)
 	end
@@ -1781,8 +1885,31 @@ local function CreateHeld()
 		local g = Guild()
 		local a = SelectedAsk(g)
 		if a then
-			Confirm(L["Mark %s as given to %s? Trades and mail are noticed by themselves, so this is for handing it over some other way."]:format(
-				ns.Held.ItemText(a.i, a.c - a.given), ns.Stats.DisplayName(g, a.asker)), function() ns.Held.Give(a.id, nil, "x") end)
+			local text = a.guild
+				and L["Mark %s as given to %s? Trades and mail are noticed by themselves; this one counts once they say they got it."]
+				or L["Mark %s as given to %s? Trades and mail are noticed by themselves, so this is for handing it over some other way."]
+			Confirm(text:format(ns.Held.ItemText(a.i, a.c - a.given), ns.Stats.DisplayName(g, a.asker)),
+				function() ns.Held.Give(a.id, nil, "x") end)
+		end
+	end)
+	-- Whoever asked the guild says whether they got what was marked as given.
+	local function FirstUnconfirmed()
+		local a = SelectedAsk(Guild())
+		return a and a.unconfirmed and a.unconfirmed[1]
+	end
+	page.gotIt = Button(act, L["Got it"], 70)
+	page.gotIt:SetScript("OnClick", function()
+		local u = FirstUnconfirmed()
+		if u then
+			ns.Held.Confirm(u.id)
+		end
+	end)
+	page.notGot = Button(act, L["Didn't get it"], 110)
+	page.notGot:SetScript("OnClick", function()
+		local u = FirstUnconfirmed()
+		if u then
+			Confirm(L["Say you didn't get %s from %s? It won't count."]:format(ns.Held.ItemText(u.rec.i, u.c),
+				ns.Stats.DisplayName(Guild(), u.giver)), function() ns.Held.Deny(u.id) end)
 		end
 	end)
 	page.decline = Button(act, L["Decline"], 80)
@@ -1815,8 +1942,12 @@ local function CreateHeld()
 		local g = Guild()
 		local a = SelectedAsk(g)
 		if a then
-			Confirm(L["Take back what %s gave %s for this request? It will count for no points."]:format(
-				ns.Stats.DisplayName(g, a.holder), ns.Stats.DisplayName(g, a.asker)), function() ns.Held.TakeBack(a.id) end)
+			local text = a.guild
+				and L["Take back what was given to %s for this request? It will count for no points."]:format(
+					ns.Stats.DisplayName(g, a.asker))
+				or L["Take back what %s gave %s for this request? It will count for no points."]:format(
+					ns.Stats.DisplayName(g, a.holder), ns.Stats.DisplayName(g, a.asker))
+			Confirm(text, function() ns.Held.TakeBack(a.id) end)
 		end
 	end)
 	page.all = Check(act, L["Show finished requests"], function(on)
@@ -1825,13 +1956,13 @@ local function CreateHeld()
 	end)
 	page.all:SetPoint("RIGHT", -170, 0)
 
-	-- Holding something from your bags.
+	-- Holding something from your bags, or asking the guild for something.
 	local bar = CreateFrame("Frame", nil, page)
 	bar:SetPoint("BOTTOMLEFT", 0, 0)
 	bar:SetSize(WIDTH - 30, 30)
 	page.bar = bar
-	local holdLabel = Label(bar, L["Hold for the guild:"], bar, 2, -8)
-	page.item = Edit(bar, 190, L["Shift-click an item in your bags to put it here."])
+	local holdLabel = Label(bar, L["Item"], bar, 2, -8)
+	page.item = Edit(bar, 190, L["Shift-click an item, in your bags or in chat, to put it here."])
 	page.item:SetPoint("LEFT", holdLabel, "RIGHT", 8, 0)
 	local countLabel = Text(bar, "GameFontNormalSmall")
 	countLabel:SetText(L["Count"])
@@ -1846,16 +1977,37 @@ local function CreateHeld()
 	page.note:SetPoint("LEFT", noteLabel, "RIGHT", 8, 0)
 	page.holdButton = Button(bar, L["Hold it"], 80)
 	page.holdButton:SetPoint("LEFT", page.note, "RIGHT", 8, 0)
+	local function Clear()
+		page.item:SetText("")
+		page.count:SetText("1")
+		page.note:SetText("")
+	end
 	page.holdButton:SetScript("OnClick", function()
 		if ns.Held.List(page.item:GetText(), tonumber(page.count:GetText()) or 1, page.note:GetText()) then
-			page.item:SetText("")
-			page.count:SetText("1")
-			page.note:SetText("")
+			Clear()
 		end
+	end)
+	page.needButton = Button(bar, L["Ask the guild"], 110)
+	page.needButton:SetPoint("LEFT", page.holdButton, "RIGHT", 4, 0)
+	page.needButton:SetScript("OnClick", function()
+		if ns.Held.Need(page.item:GetText(), tonumber(page.count:GetText()) or 1, page.note:GetText()) then
+			Clear()
+		end
+	end)
+	page.needButton:SetScript("OnEnter", function(self)
+		GameTooltip:SetOwner(self, "ANCHOR_TOP")
+		GameTooltip:AddLine(L["Ask the guild"], 1, 1, 1)
+		GameTooltip:AddLine(L["For an item nobody holds for the guild: anyone who has it can trade or mail it to you, and guild mates who have it are told."],
+			nil, nil, nil, true)
+		GameTooltip:Show()
+	end)
+	page.needButton:SetScript("OnLeave", function()
+		GameTooltip:Hide()
 	end)
 	page.buttons = {
 		ask = page.askButton, stop = page.stop, takeDown = page.takeDown, give = page.give, decline = page.decline,
 		cancel = page.cancel, remove = page.remove, takeBack = page.takeBack, hold = page.holdButton, mail = page.mail,
+		need = page.needButton, gotIt = page.gotIt, notGot = page.notGot,
 	}
 	return page
 end
@@ -1932,11 +2084,11 @@ local function RefreshHeld(page)
 	local picked = SelectedAsk(g)
 	page.requests:SetData(asks, function(row, a)
 		local c = row.cells
-		row.icon:SetTexture(U.ItemIcon(a.i))
+		row.icon:SetTexture(a.s and ns.Held.EnchantIcon(a.s) or U.ItemIcon(a.i))
 		c[1]:SetText(U.When(a.t))
-		c[2]:SetText(ns.Held.ItemText(a.i, a.c))
+		c[2]:SetText(ns.Held.Thing(a))
 		c[3]:SetText(HeldName(g, a.asker))
-		c[4]:SetText(HeldName(g, a.holder))
+		c[4]:SetText(a.guild and U.Color(HELD_COLOR, L["The guild"]) or HeldName(g, a.holder))
 		c[5]:SetText(U.Color(STATE_COLOR[a.state] or GREY, ns.Held.StateText(a)))
 		if a == picked then
 			row:LockHighlight()
@@ -1946,14 +2098,23 @@ local function RefreshHeld(page)
 	end, heldView.all and L["No requests yet."] or L["No requests waiting. Tick the box to see finished ones."])
 
 	local a = picked
-	page.mail:SetShown(a and a.open and a.holder == me or false)
-	page.give:SetShown(a and a.open and a.holder == me or false)
+	-- The holder fills a request to them; anyone but whoever asked fills one
+	-- to the guild (an enchant, if they know it; it can't be mailed).
+	local canGive = a and a.open and (a.holder == me or (a.guild and a.asker ~= me))
+		and (not a.s or ns.Held.Knows(g, me, a.s)) or false
+	page.mail:SetShown(canGive and a ~= nil and not a.s)
+	page.give:SetShown(canGive)
 	page.decline:SetShown(a and a.open and a.holder == me or false)
 	page.cancel:SetShown(a and a.open and a.asker == me or false)
+	local toConfirm = a and a.asker == me and a.unconfirmed and #a.unconfirmed > 0 or false
+	page.gotIt:SetShown(toConfirm)
+	page.notGot:SetShown(toConfirm)
 	page.remove:SetShown(a and a.open and officer and a.holder ~= me and a.asker ~= me or false)
-	page.takeBack:SetShown(a and #a.gives > 0 and (officer or a.holder == me) or false)
-	InRow(page.actBar, { page.mail, page.give, page.decline, page.cancel, page.remove, page.takeBack })
+	page.takeBack:SetShown(a and #a.gives > 0 and (officer or (a.holder ~= nil and a.holder == me)) or false)
+	InRow(page.actBar, { page.mail, page.give, page.decline, page.gotIt, page.notGot, page.cancel, page.remove,
+		page.takeBack })
 	local any = page.give:IsShown() or page.cancel:IsShown() or page.remove:IsShown() or page.takeBack:IsShown()
+		or page.gotIt:IsShown()
 	if not a then
 		page.actText:SetText(L["Click a request to act on it."])
 	elseif not any then
@@ -1962,6 +2123,122 @@ local function RefreshHeld(page)
 		page.actText:SetText("")
 	end
 	page.all:SetChecked(heldView.all)
+end
+
+--------------------------------------------------------------------------------
+-- Enchants guild enchanters know, to ask for
+--------------------------------------------------------------------------------
+
+local enchantView = { search = "", selected = nil }
+
+local function CreateEnchants()
+	local page = Page("enchants")
+	page.intro = Text(page, "GameFontHighlightSmall")
+	page.intro:SetPoint("TOPLEFT", 2, -4)
+	page.intro:SetWidth(WIDTH - 40)
+	page.intro:SetText(L["Enchants the guild's enchanters know (Guild Donor learns them when they open their Enchanting window). Ask for one: enchanters who know it are told, and enchanting it in a trade marks it given."])
+
+	local searchLabel = Label(page, L["Search"], page, 2, -30)
+	page.search = SearchBox(page, 180, function(text)
+		enchantView.search = text
+		UI.Refresh()
+	end)
+	page.search:SetPoint("LEFT", searchLabel, "RIGHT", 8, 0)
+
+	page.list = List(page, {
+		{ title = L["Enchant"], width = 240 },
+		{ title = L["Materials"], width = 280 },
+		{ title = L["Known by"], width = 150 },
+		{ title = L["Worth"], width = 60, justify = "RIGHT" },
+	}, 15, 1)
+	page.list:SetPoint("TOPLEFT", 0, -50)
+	page.list.onEnter = function(row, craft)
+		local g = Guild()
+		EnchantTooltip(row, craft.s, function(tooltip)
+			AddEnchantLines(tooltip, g, craft.s)
+		end)
+	end
+	page.list.onClick = function(craft)
+		enchantView.selected = craft.s
+		UI.Refresh()
+	end
+
+	-- Asking for the one picked.
+	local bar = CreateFrame("Frame", nil, page)
+	bar:SetPoint("BOTTOMLEFT", 0, 0)
+	bar:SetSize(WIDTH - 30, 30)
+	page.bar = bar
+	page.askText = Text(bar, "GameFontHighlightSmall")
+	page.askText:SetPoint("LEFT", 2, 0)
+	page.askText:SetWidth(330)
+	page.askText:SetWordWrap(false)
+	page.noteLabel = Text(bar, "GameFontNormalSmall")
+	page.noteLabel:SetText(L["Note"])
+	page.noteLabel:SetPoint("LEFT", page.askText, "RIGHT", 8, 0)
+	page.note = Edit(bar, 200)
+	page.note:SetPoint("LEFT", page.noteLabel, "RIGHT", 8, 0)
+	page.ask = Button(bar, L["Ask for it"], 100)
+	page.ask:SetPoint("LEFT", page.note, "RIGHT", 8, 0)
+	page.ask:SetScript("OnClick", function()
+		if enchantView.selected and ns.Held.NeedEnchant(enchantView.selected, page.note:GetText()) then
+			page.note:SetText("")
+		end
+	end)
+	return page
+end
+
+local function RefreshEnchants(page)
+	local g = Guild()
+	local search = enchantView.search
+	local rows = {}
+	for s, craft in pairs(ns.Held.State(g).crafts) do
+		craft.name = ns.Held.EnchantName(s)
+		local names = {}
+		for i, who in ipairs(craft.by) do
+			names[i] = ns.Stats.DisplayName(g, who)
+		end
+		craft.byNames = table.concat(names, ", ")
+		craft.matsText = ns.Held.MatsText(craft.mats)
+		local keep = search == "" or craft.name:lower():find(search, 1, true)
+			or craft.byNames:lower():find(search, 1, true)
+		if not keep then
+			for _, m in ipairs(craft.mats) do
+				local name = ns.Values.Name(m.id)
+				keep = keep or (name and name:lower():find(search, 1, true))
+			end
+		end
+		if keep then
+			rows[#rows + 1] = craft
+		end
+	end
+	table.sort(rows, function(a, b)
+		if a.name ~= b.name then return a.name < b.name end
+		return a.s < b.s
+	end)
+	page.list:SetData(rows, function(row, craft)
+		local c = row.cells
+		row.icon:SetTexture(ns.Held.EnchantIcon(craft.s))
+		c[1]:SetText(craft.name)
+		c[2]:SetText(craft.matsText)
+		local names = {}
+		for i = 1, math.min(2, #craft.by) do
+			names[i] = HeldName(g, craft.by[i])
+		end
+		c[3]:SetText(table.concat(names, ", ") .. (#craft.by > 2 and U.Color(GREY, " +" .. (#craft.by - 2)) or ""))
+		c[4]:SetText(U.Points(ns.Held.MatsValue(g, craft.mats)))
+		if craft.s == enchantView.selected then
+			row:LockHighlight()
+		else
+			row:UnlockHighlight()
+		end
+	end, search ~= "" and L["No enchant matches."]
+		or L["No guild enchanter with Guild Donor has opened their Enchanting window yet."])
+	local picked = enchantView.selected and ns.Held.State(g).crafts[enchantView.selected]
+	for _, w in ipairs({ page.noteLabel, page.note, page.ask }) do
+		w:SetShown(picked and true or false)
+	end
+	page.askText:SetText(picked and L["Ask the guild for %s"]:format(ns.Held.Thing({ s = picked.s }))
+		or U.Color(GREY, L["Click an enchant to ask for it."]))
 end
 
 --------------------------------------------------------------------------------
@@ -2203,12 +2480,339 @@ local function RefreshOfficer(page)
 end
 
 --------------------------------------------------------------------------------
+-- The guild raffle
+--------------------------------------------------------------------------------
+
+local raffleView = { mode = "next", selected = nil, winner = nil, basis = "gold", filled = nil }
+
+local function Gave(basis, amount)
+	return basis == "gold" and U.Money(amount, true) or U.Points(amount)
+end
+
+local function CreateRaffle()
+	local page = Page("raffle")
+	page.modes = Choices(page, {
+		{ value = "next", text = L["Next raffle"], width = 110 },
+		{ value = "past", text = L["Past raffles"], width = 110 },
+	}, function(value)
+		raffleView.mode = value
+		UI.Refresh()
+	end)
+	page.modes.first:SetPoint("TOPLEFT", 0, 0)
+
+	-- The next raffle, as it stands.
+	local nxt = CreateFrame("Frame", nil, page)
+	nxt:SetPoint("TOPLEFT", 0, -30)
+	nxt:SetPoint("BOTTOMRIGHT")
+	page.next = nxt
+	page.rules = Text(nxt, "GameFontHighlightSmall")
+	page.rules:SetPoint("TOPLEFT", 2, -2)
+	page.rules:SetWidth(WIDTH - 40)
+	page.window = Text(nxt, "GameFontNormalSmall")
+	page.window:SetPoint("TOPLEFT", 2, -34)
+	page.window:SetWidth(WIDTH - 40)
+	page.entrants = List(nxt, {
+		{ title = L["Entrant"], width = 170 },
+		{ title = L["Gave"], width = 100, justify = "RIGHT" },
+		{ title = L["Chance"], width = 80, justify = "RIGHT" },
+	}, 14)
+	page.entrants:SetPoint("TOPLEFT", 0, -56)
+	page.entrants.onEnter = function(row, e)
+		GameTooltip:SetOwner(row, "ANCHOR_RIGHT")
+		GameTooltip:AddLine(HeldName(Guild(), e.key))
+		GameTooltip:AddLine(L["%.1f%% chance of the grand prize."]:format(e.chance * 100), 1, 1, 1)
+		GameTooltip:Show()
+	end
+
+	-- Officers set it up.
+	local form = CreateFrame("Frame", nil, nxt)
+	form:SetPoint("TOPLEFT", 380, -56)
+	form:SetSize(360, 300)
+	page.form = form
+	local basisLabel = Text(form, "GameFontNormalSmall")
+	basisLabel:SetText(L["What counts"])
+	basisLabel:SetPoint("TOPLEFT", 0, -4)
+	page.basis = Choices(form, {
+		{ value = "gold", text = L["Gold"], width = 70 },
+		{ value = "points", text = L["Points"], width = 70 },
+	}, function(value)
+		raffleView.basis = value
+		page.basis:Pick(value)
+		page.minLabel:SetText(value == "gold" and L["Least to enter (gold)"] or L["Least to enter (points)"])
+	end)
+	page.basis.first:SetPoint("LEFT", basisLabel, "RIGHT", 10, 0)
+	page.days = Field(form, L["Days (0: since the last raffle)"], 40, 0, -30)
+	page.pool = Field(form, L["Prize pool, % of the gold donated"], 40, 0, -56)
+	page.winners = Field(form, L["Winners"], 40, 0, -82)
+	page.grand = Field(form, L["Grand prize, % of the pool"], 40, 0, -108)
+	local minLabel
+	page.min, minLabel = Field(form, L["Least to enter (gold)"], 60, 0, -134)
+	page.minLabel = minLabel
+	page.weighted = Check(form, L["Chances go by what each gave"], function() end)
+	page.weighted:SetPoint("TOPLEFT", 0, -156)
+	page.officers = Check(form, L["Leave out officers"], function() end)
+	page.officers:SetPoint("TOPLEFT", 0, -180)
+	page.save = Button(form, L["Save settings"], 110)
+	page.save:SetPoint("TOPLEFT", 0, -208)
+	page.save:SetScript("OnClick", function()
+		local s = {
+			basis = raffleView.basis,
+			days = tonumber(page.days:GetText()),
+			pool = tonumber(page.pool:GetText()),
+			winners = tonumber(page.winners:GetText()),
+			grand = tonumber(page.grand:GetText()),
+			weighted = page.weighted:GetChecked() and true or false,
+			min = tonumber(page.min:GetText()) or 0,
+			officers = page.officers:GetChecked() and true or false,
+		}
+		if not s.days or s.days < 0 or not s.pool or s.pool < 0 or s.pool > 100 or not s.winners or s.winners < 1
+			or s.winners > 10 or not s.grand or s.grand < 0 or s.grand > 100 or s.min < 0 then
+			U.Print(L["Give days (0 or more), a pool and a grand prize of 0 to 100%, and 1 to 10 winners."])
+			return
+		end
+		s.days, s.winners = math.floor(s.days), math.floor(s.winners)
+		if s.basis == "gold" then
+			s.min = math.floor(s.min * 10000)
+		end
+		ns.Officer.Set("raffle", ns.Raffle.Encode(s))
+	end)
+	page.who = Field(form, L["Member"], 120, 0, -240)
+	local function LeaveOut(value)
+		local g = Guild()
+		local key = ns.Roster.Resolve(page.who:GetText(), g)
+		if not key then
+			U.Print(L["Give a guild member's name first."])
+			return
+		end
+		ns.Officer.Set("rx:" .. key, value)
+		page.who:SetText("")
+	end
+	page.leaveOut = Button(form, L["Leave out"], 80)
+	page.leaveOut:SetPoint("LEFT", page.who, "RIGHT", 6, 0)
+	page.leaveOut:SetScript("OnClick", function() LeaveOut(1) end)
+	page.letIn = Button(form, L["Let in"], 70)
+	page.letIn:SetPoint("LEFT", page.leaveOut, "RIGHT", 4, 0)
+	page.letIn:SetScript("OnClick", function() LeaveOut(0) end)
+	page.out = Text(form, "GameFontDisableSmall")
+	page.out:SetPoint("TOPLEFT", 0, -266)
+	page.out:SetWidth(350)
+	page.draw = Button(nxt, L["Draw now"], 120)
+	page.draw:SetPoint("BOTTOMRIGHT", 0, 4)
+	page.draw:SetScript("OnClick", function()
+		local n = ns.Raffle.Next(Guild())
+		Confirm(L["Draw the raffle now? %s, a prize pool of %s."]:format(U.Plural(#n.entrants, L["entrant"], L["entrants"]),
+			U.Money(n.pool)), function()
+			local rec = ns.Raffle.Draw()
+			if rec then
+				raffleView.mode, raffleView.selected = "past", rec.id
+				UI.Refresh()
+			end
+		end)
+	end)
+	page.nextNote = Text(nxt, "GameFontDisableSmall")
+	page.nextNote:SetPoint("BOTTOMLEFT", 2, 8)
+	page.nextNote:SetWidth(WIDTH - 180)
+
+	-- Raffles drawn before.
+	local past = CreateFrame("Frame", nil, page)
+	past:SetPoint("TOPLEFT", 0, -30)
+	past:SetPoint("BOTTOMRIGHT")
+	page.past = past
+	page.raffles = List(past, {
+		{ title = L["Drawn"], width = 100 },
+		{ title = L["Donations from"], width = 160 },
+		{ title = L["Pool"], width = 90, justify = "RIGHT" },
+		{ title = L["Entrants"], width = 70, justify = "RIGHT" },
+		{ title = L["Grand prize"], width = 210 },
+		{ title = L["Paid"], width = 70, justify = "RIGHT" },
+	}, 7)
+	page.raffles:SetPoint("TOPLEFT", 0, 0)
+	page.raffles.onClick = function(r)
+		raffleView.selected, raffleView.winner = r.id, nil
+		UI.Refresh()
+	end
+	page.detail = Text(past, "GameFontHighlightSmall")
+	page.detail:SetPoint("TOPLEFT", 2, -156)
+	page.detail:SetWidth(WIDTH - 40)
+	page.prizes = List(past, {
+		{ title = L["Place"], width = 100 },
+		{ title = L["Winner"], width = 200 },
+		{ title = L["Prize"], width = 110, justify = "RIGHT" },
+		{ title = L["Paid"], width = 280 },
+	}, 6)
+	page.prizes:SetPoint("TOPLEFT", 0, -176)
+	page.prizes.onClick = function(w)
+		raffleView.winner = w.key
+		UI.Refresh()
+	end
+	page.markPaid = Button(past, L["Mark paid"], 100)
+	page.markPaid:SetPoint("TOPLEFT", 0, -312)
+	page.markPaid:SetScript("OnClick", function()
+		if raffleView.selected and raffleView.winner then
+			ns.Raffle.MarkPaid(raffleView.selected, raffleView.winner)
+		end
+	end)
+	page.announce = Button(past, L["Announce"], 100)
+	page.announce:SetPoint("LEFT", page.markPaid, "RIGHT", 4, 0)
+	page.announce:SetScript("OnClick", function()
+		if raffleView.selected then
+			ns.Raffle.Announce(raffleView.selected)
+		end
+	end)
+	page.takeBack = Button(past, L["Take back"], 100)
+	page.takeBack:SetPoint("LEFT", page.announce, "RIGHT", 4, 0)
+	page.takeBack:SetScript("OnClick", function()
+		local id = raffleView.selected
+		if id then
+			Confirm(L["Take this raffle back? It goes from the log, as if it was never drawn."], function()
+				ns.Officer.Undo(id)
+			end)
+		end
+	end)
+	page.pastNote = Text(past, "GameFontDisableSmall")
+	page.pastNote:SetPoint("TOPLEFT", 2, -342)
+	page.pastNote:SetWidth(WIDTH - 40)
+	page.buttons = {
+		save = page.save, leaveOut = page.leaveOut, letIn = page.letIn, draw = page.draw, markPaid = page.markPaid,
+		announce = page.announce, takeBack = page.takeBack,
+	}
+	return page
+end
+
+local PLACES = { L["Grand prize"] }
+
+local function RefreshNextRaffle(page, g, officer)
+	local n = ns.Raffle.Next(g)
+	local s = n.settings
+	page.rules:SetText(ns.Raffle.Describe(s))
+	local prizes = {}
+	for i, p in ipairs(n.prizes) do
+		prizes[i] = U.Money(p)
+	end
+	page.window:SetText(L["%s to now: %s donated, so a prize pool of %s. Prizes: %s."]:format(date("%b %d %H:%M", n.from),
+		U.Money(n.gold), U.Money(n.pool), #prizes > 0 and table.concat(prizes, ", ") or L["none yet"]))
+	page.entrants:SetData(n.entrants, function(row, e)
+		local c = row.cells
+		c[1]:SetText(HeldName(g, e.key))
+		c[2]:SetText(Gave(s.basis, e.amount))
+		c[3]:SetText(("%.1f%%"):format(e.chance * 100))
+	end, L["Nobody has given anything in this raffle's time yet."])
+	page.form:SetShown(officer)
+	page.draw:SetShown(officer)
+	-- The form shows the settings, filled again only when they change (not
+	-- while an officer is typing).
+	local code = ns.Raffle.Encode(s)
+	if raffleView.filled ~= code then
+		raffleView.filled = code
+		raffleView.basis = s.basis
+		page.basis:Pick(s.basis)
+		page.minLabel:SetText(s.basis == "gold" and L["Least to enter (gold)"] or L["Least to enter (points)"])
+		page.days:SetText(tostring(s.days))
+		page.pool:SetText(tostring(s.pool))
+		page.winners:SetText(tostring(s.winners))
+		page.grand:SetText(tostring(s.grand))
+		page.min:SetText(tostring(s.basis == "gold" and s.min / 10000 or s.min))
+		page.weighted:SetChecked(s.weighted)
+		page.officers:SetChecked(s.officers)
+	end
+	local out = {}
+	for key in pairs(s.out) do
+		out[#out + 1] = ns.Stats.DisplayName(g, key)
+	end
+	table.sort(out)
+	page.out:SetText(#out > 0 and L["Left out: %s"]:format(table.concat(out, ", ")) or L["Nobody is left out by name."])
+	page.nextNote:SetText(officer and L["The draw goes to every guild mate with Guild Donor, who can check it gives the same winners."]
+		or L["Officers set up and draw the raffle."])
+end
+
+local function RefreshPastRaffles(page, g, officer)
+	local past = ns.Raffle.Past(g)
+	local picked
+	for _, r in ipairs(past) do
+		if r.id == raffleView.selected then
+			picked = r
+		end
+	end
+	picked = picked or past[1]
+	local function Paid(r)
+		local n = 0
+		for _, w in ipairs(r.winners) do
+			if w.paid then n = n + 1 end
+		end
+		return n
+	end
+	page.raffles:SetData(past, function(row, r)
+		local c = row.cells
+		local first = r.winners[1]
+		c[1]:SetText(U.Date(r.t))
+		c[2]:SetText(date("%b %d", r.from) .. " - " .. date("%b %d", r.t))
+		c[3]:SetText(U.Money(r.pool, true))
+		c[4]:SetText(tostring(#r.entrants))
+		c[5]:SetText(first and (HeldName(g, first.key) .. "  " .. U.Money(first.prize)) or "")
+		c[6]:SetText(("%d / %d"):format(Paid(r), #r.winners))
+		if r == picked then
+			row:LockHighlight()
+		else
+			row:UnlockHighlight()
+		end
+	end, L["No raffle has been drawn yet."])
+	local winner
+	if picked then
+		for _, w in ipairs(picked.winners) do
+			if w.key == raffleView.winner then
+				winner = w
+			end
+		end
+		page.detail:SetText(L["Drawn %s by %s, %s. %s"]:format(date("%b %d %H:%M", picked.t), picked.rec.a,
+			picked.basis == "gold" and L["by gold donated"] or L["by points earned"],
+			ns.Raffle.Verify(picked) and L["Checked: drawing again from its entrants gives the same winners."]
+				or U.Color("ffff6060", L["Drawing again from its entrants gives different winners!"])))
+	else
+		page.detail:SetText("")
+	end
+	page.prizes:SetData(picked and picked.winners or {}, function(row, w)
+		local c = row.cells
+		c[1]:SetText(PLACES[w.place] or ("#" .. w.place))
+		c[2]:SetText(HeldName(g, w.key))
+		c[3]:SetText(U.Money(w.prize))
+		c[4]:SetText(w.paid and U.Color("ff60ff60", L["Paid by %s, %s"]:format(w.paid.a, U.Date(w.paid.t)))
+			or U.Color(GREY, L["Not paid yet"]))
+		if w == winner then
+			row:LockHighlight()
+		else
+			row:UnlockHighlight()
+		end
+	end, "")
+	page.markPaid:SetShown(officer and winner ~= nil and not winner.paid)
+	page.announce:SetShown(officer and picked ~= nil)
+	page.takeBack:SetShown(officer and picked ~= nil)
+	page.pastNote:SetText(officer and L["Withdraw a prize from the guild bank, then pick its winner and click Mark paid: your withdrawal then counts for nothing."]
+		or "")
+end
+
+local function RefreshRaffle(page)
+	local g = Guild()
+	local officer = ns.Officer.PlayerIsOfficer(g)
+	page.modes:Pick(raffleView.mode)
+	if raffleView.mode == "past" then
+		page.next:Hide()
+		page.past:Show()
+		RefreshPastRaffles(page, g, officer)
+	else
+		page.past:Hide()
+		page.next:Show()
+		RefreshNextRaffle(page, g, officer)
+	end
+end
+
+--------------------------------------------------------------------------------
 -- Showing and refreshing
 --------------------------------------------------------------------------------
 
 local REFRESH = {
 	board = RefreshBoard, activity = RefreshActivity, wanted = RefreshWanted, bank = RefreshBank,
-	held = RefreshHeld, officer = RefreshOfficer, settings = RefreshSettings,
+	held = RefreshHeld, enchants = RefreshEnchants, raffle = RefreshRaffle, officer = RefreshOfficer,
+	settings = RefreshSettings,
 }
 
 function UI.Refresh()
@@ -2268,6 +2872,8 @@ local function Build()
 	CreateWanted()
 	CreateBank()
 	CreateHeld()
+	CreateEnchants()
+	CreateRaffle()
 	CreateOfficer()
 	CreateSettings()
 	board.period = ns.db.ui.period or "season"
@@ -2449,24 +3055,30 @@ local function AddHeldStock(tooltip, id)
 		return
 	end
 	local g = ns.guild
-	local list = ns.Held.ForItem(g, id)
-	if #list == 0 then
-		return
-	end
-	tooltip:AddLine(" ")
-	tooltip:AddLine(L["Held for the guild by"], 1, 0.82, 0)
-	for i, listing in ipairs(list) do
-		if i > MAX_STOCK_LINES then
-			local rest = 0
-			for j = i, #list do
-				rest = rest + list[j].c
-			end
-			tooltip:AddDoubleLine(L["%d more members"]:format(#list - i + 1), U.Group(rest), 0.7, 0.7, 0.7, 1, 1, 1)
-			break
+	-- Lines of { member, count }, at most MAX_STOCK_LINES, then the rest summed.
+	local function Block(header, list, Who, Count)
+		if #list == 0 then
+			return
 		end
-		tooltip:AddDoubleLine(U.Color(U.ClassColor(ns.Roster.Class(listing.holder)), ns.Stats.DisplayName(g, listing.holder)),
-			U.Group(listing.c), 1, 1, 1, 1, 1, 1)
+		tooltip:AddLine(" ")
+		tooltip:AddLine(header, 1, 0.82, 0)
+		for i, entry in ipairs(list) do
+			if i > MAX_STOCK_LINES then
+				local rest = 0
+				for j = i, #list do
+					rest = rest + Count(list[j])
+				end
+				tooltip:AddDoubleLine(L["%d more members"]:format(#list - i + 1), U.Group(rest), 0.7, 0.7, 0.7, 1, 1, 1)
+				break
+			end
+			local who = Who(entry)
+			tooltip:AddDoubleLine(U.Color(U.ClassColor(ns.Roster.Class(who)), ns.Stats.DisplayName(g, who)),
+				U.Group(Count(entry)), 1, 1, 1, 1, 1, 1)
+		end
 	end
+	Block(L["Held for the guild by"], ns.Held.ForItem(g, id), function(l) return l.holder end, function(l) return l.c end)
+	Block(L["Asked of the guild by"], ns.Held.Needs(g, id), function(a) return a.asker end,
+		function(a) return a.c - a.given end)
 end
 
 local function OnItemTooltip(tooltip, id, data)
@@ -2565,19 +3177,25 @@ end
 -- the page's Item box.
 local function HookLinks()
 	local function Insert(link)
-		if type(link) ~= "string" or not link:find("item:", 1, true) then
+		if type(link) ~= "string" then
+			return
+		end
+		-- An enchant's link only goes in the Held page's box (to ask for it).
+		local item = link:find("item:", 1, true) ~= nil
+		local held = pages.held and pages.held.item
+		if not item and not ns.Held.ParseEnchant(link) then
 			return
 		end
 		local focus = GetCurrentKeyBoardFocus and GetCurrentKeyBoardFocus()
 		if focus then
-			if focus.donorItem then
+			if focus.donorItem and (item or focus == held) then
 				focus:SetText(link)
 				CloseSplitBoxes(focus, true)
 			end
 			return
 		end
 		local box = DefaultItemBox()
-		if box and not ChatOpen() then
+		if box and (item or box == held) and not ChatOpen() then
 			box:SetText(link)
 			CloseSplitBoxes(box, false)
 		end

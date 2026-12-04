@@ -40,6 +40,13 @@ local OPTIONS = {
 	sync = true, -- share records with guild mates
 	minimap = true, -- the button on the minimap
 	debug = false,
+	-- Messages in chat (Held.lua):
+	asks = true, -- someone asks for an item the player holds
+	fill = true, -- a request to the guild the player could fill
+	updates = true, -- what happens to the player's requests, held items and enchants
+	login = true, -- after logging in, what is waiting on the player
+	sound = true, -- a sound with request messages
+	raffle = true, -- a guild raffle drawn (Raffle.lua)
 }
 
 local VERSION = 2

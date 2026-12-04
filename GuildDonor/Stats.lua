@@ -322,31 +322,31 @@ function St.Board(g, period)
 	-- Held items given for requests: a deposit by the holder, a withdrawal by
 	-- whoever asked.
 	for _, give in ipairs(ns.Held.Gives(g)) do
-		local per = ns.Values.PerItem(g, give.i, give.t)
-		if not per then
+		-- (An enchant is worth its materials, and counts as them.)
+		local value, loading = ns.Held.GiveValue(g, give)
+		if loading then
 			pending = true
 		end
-		per = per or 0
+		local count = ns.Held.GiveCount(give)
 		if Counts(give.holder, give.t) then
 			local r = Row(give.holder, St.DisplayName(g, give.holder))
-			local points = per * give.c
-			r.points = r.points + points
-			r.itemPoints = r.itemPoints + points
-			r.itemsIn = r.itemsIn + give.c
-			r.valueIn = r.valueIn + points
-			r.heldIn = r.heldIn + give.c
+			r.points = r.points + value
+			r.itemPoints = r.itemPoints + value
+			r.itemsIn = r.itemsIn + count
+			r.valueIn = r.valueIn + value
+			r.heldIn = r.heldIn + count
 			if give.t > r.last then
 				r.last = give.t
 			end
 		end
 		if Counts(give.asker, give.t) then
 			local r = Row(give.asker, St.DisplayName(g, give.asker))
-			local points = -per * give.c * st.wfac
+			local points = -value * st.wfac
 			r.points = r.points + points
 			r.itemPoints = r.itemPoints + points
-			r.itemsOut = r.itemsOut + give.c
-			r.valueOut = r.valueOut + per * give.c
-			r.heldOut = r.heldOut + give.c
+			r.itemsOut = r.itemsOut + count
+			r.valueOut = r.valueOut + value
+			r.heldOut = r.heldOut + count
 			if give.t > r.last then
 				r.last = give.t
 			end
@@ -427,7 +427,7 @@ function St.Activity(g)
 	for index, give in ipairs(ns.Held.Gives(g)) do
 		for _, side in ipairs({ { "d", give.holder, give.asker }, { "w", give.asker, give.holder } }) do
 			list[#list + 1] = {
-				e = { k = side[1], n = St.DisplayName(g, side[2]), i = give.i, c = give.c, lo = give.t, hi = give.t },
+				e = { k = side[1], n = St.DisplayName(g, side[2]), i = give.i, s = give.s, c = give.c, lo = give.t, hi = give.t },
 				tab = St.HELD, t = give.t, index = index, member = side[2], other = side[3], held = give,
 			}
 		end

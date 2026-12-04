@@ -17,14 +17,25 @@ local L, U = ns.L, ns.U
 --               in the guild bank, "g" gone from the holder's bags, "f"
 --               given to someone who asked)
 --   k = "ask":  h (the holder's name key), i, c, r (note)
---   k = "give": ref (the ask), n (who asked), i, c, w (how: "t" trade, "m"
---               mail, "x" marked by hand)
---   k = "drop": ref, r: an ask cancelled by whoever asked, declined by the
---               holder or removed by an officer; a give taken back by its
---               holder or an officer; a hold taken down by an officer.
+--   k = "need": i, c, r: a request to the whole guild, for an item nobody
+--               holds; anyone may fill it. Or s (an enchant's spell) for an
+--               enchant, which enchanters who know it may fill.
+--   k = "give": ref (the ask or need), n (who asked), i or s, c, w (how:
+--               "t" trade, "m" mail, "x" marked by hand); for an enchant, m
+--               (the materials the enchanter supplied, which its points are)
+--   k = "craft": m, the enchants the author knows and what each takes
+--               ("<spell>-<materials>/..."); only an author's newest is kept
+--   k = "got":  ref (a give marked by hand for a need): whoever asked says
+--               they got it, and only then does it count
+--   k = "drop": ref, r: an ask or need cancelled by whoever asked, an ask
+--               declined by the holder, either removed by an officer; a give
+--               taken back by whoever gave it or an officer, or (a need's,
+--               marked by hand and not yet confirmed) turned down by whoever
+--               asked; a hold taken down by an officer.
 --
--- Who counts: a hold is about its author's own bags, an ask is its author's,
--- a give counts only from the holder the ask was made to, and a drop only
+-- Who counts: a hold is about its author's own bags, an ask, a need and a
+-- got are their author's, a give counts only from the holder the ask was
+-- made to (or for a need, from anyone but whoever asked), and a drop only
 -- from the people named above. A client takes a record from its author, or
 -- passed on by an officer (as officer records are), so nobody can make up
 -- records for someone else.
@@ -41,7 +52,8 @@ local BANK_GRACE = 5 -- seconds after the guild bank closes that a drop still co
 local SETTLE = 2 -- seconds bags are left to settle before held items are counted
 local AFTER_HANDOVER = 3 -- seconds after a trade or mail before counting again
 
-H.KINDS = { hold = true, ask = true, give = true, drop = true }
+H.KINDS = { hold = true, ask = true, need = true, give = true, got = true, drop = true, craft = true }
+local MAX_CRAFT_TEXT = 12000 -- an enchanter's enchants and their materials
 local WHY = { b = true, g = true, f = true }
 local HOW = { t = true, m = true, x = true }
 
@@ -114,17 +126,47 @@ function H.Valid(rec)
 	if rec.r ~= nil and (type(rec.r) ~= "string" or #rec.r > MAX_NOTE) then
 		return false
 	end
+	-- An item (i) or an enchant (s, its spell), never both.
+	local thing = (type(rec.i) == "number") ~= (type(rec.s) == "number")
 	if rec.k == "hold" then
 		return type(rec.i) == "number" and Whole(rec.c) and (rec.w == nil or WHY[rec.w] == true)
 	elseif rec.k == "ask" then
 		return type(rec.h) == "string" and rec.h ~= "" and #rec.h <= 64 and type(rec.i) == "number"
 			and Whole(rec.c) and rec.c > 0
+	elseif rec.k == "need" then
+		return thing and Whole(rec.c) and rec.c > 0
 	elseif rec.k == "give" then
-		return type(rec.ref) == "string" and type(rec.n) == "string" and type(rec.i) == "number"
-			and Whole(rec.c) and rec.c > 0 and (rec.w == nil or HOW[rec.w] == true)
+		return type(rec.ref) == "string" and type(rec.n) == "string" and thing and Whole(rec.c) and rec.c > 0
+			and (rec.w == nil or HOW[rec.w] == true) and (rec.m == nil or (type(rec.m) == "string" and #rec.m <= 400))
+	elseif rec.k == "craft" then
+		return type(rec.m) == "string" and #rec.m <= MAX_CRAFT_TEXT
 	end
-	return type(rec.ref) == "string" -- drop
+	return type(rec.ref) == "string" -- got, drop
 end
+
+-- Materials as text: "<item>*<count>+<item>*<count>" in base 36 (characters
+-- messages carry as they are), and back as { { id, n } } by item.
+local function EncodeMats(mats)
+	local parts = {}
+	for _, m in ipairs(mats) do
+		parts[#parts + 1] = U.To36(m.id) .. "*" .. U.To36(m.n)
+	end
+	return table.concat(parts, "+")
+end
+H.EncodeMats = EncodeMats
+
+local function DecodeMats(text)
+	local mats = {}
+	for _, part in ipairs(U.Split(text or "", "+")) do
+		local id, n = part:match("^(%w+)%*(%w+)$")
+		id, n = id and U.From36(id), n and U.From36(n)
+		if id and n and n > 0 then
+			mats[#mats + 1] = { id = id, n = n }
+		end
+	end
+	return mats
+end
+H.DecodeMats = DecodeMats
 
 -- Records in the order they were made: by time, and by each client's own
 -- counter within a second.
@@ -166,6 +208,20 @@ function H.State(g)
 	end
 	table.sort(records, Before)
 
+	-- A need's give marked by hand counts once whoever asked says they got it.
+	local function NeedOf(give)
+		local need = give and give.k == "give" and byID[give.ref]
+		return need and need.k == "need" and need or nil
+	end
+	local confirmed = {} -- [give id] = the got record
+	for _, rec in ipairs(records) do
+		local need = rec.k == "got" and NeedOf(byID[rec.ref])
+		if need and not confirmed[rec.ref] and Canon(g, rec.a) == Canon(g, need.a) then
+			confirmed[rec.ref] = rec
+		end
+	end
+	st.confirmed = confirmed
+
 	-- Drops that count: the first by someone allowed to make it.
 	local dropped = {}
 	for _, rec in ipairs(records) do
@@ -175,8 +231,12 @@ function H.State(g)
 			local ok
 			if target.k == "ask" then
 				ok = who == Canon(g, target.a) or who == ns.Stats.Canon(g, target.h) or IsOfficer(g, who)
-			elseif target.k == "give" then
+			elseif target.k == "need" then
 				ok = who == Canon(g, target.a) or IsOfficer(g, who)
+			elseif target.k == "give" then
+				local need = NeedOf(target)
+				ok = who == Canon(g, target.a) or IsOfficer(g, who)
+					or (need and target.w == "x" and not confirmed[target.id] and who == Canon(g, need.a))
 			elseif target.k == "hold" then
 				ok = IsOfficer(g, who)
 			end
@@ -211,39 +271,77 @@ function H.State(g)
 		end
 	end
 
-	-- Requests and what was given for them.
+	-- Enchants guild mates know, from each enchanter's newest craft record:
+	-- crafts[spell] = { s, mats = { { id, n } }, by = { enchanter keys } }.
+	local newestCraft = {}
 	for _, rec in ipairs(records) do
-		if rec.k == "ask" then
+		if rec.k == "craft" then
+			newestCraft[Canon(g, rec.a)] = rec -- (oldest first, so the newest stays)
+		end
+	end
+	st.crafts = {}
+	for who, rec in pairs(newestCraft) do
+		for _, part in ipairs(U.Split(rec.m, "/")) do
+			local spellText, matsText = part:match("^(%w+)%-(.*)$")
+			local s = spellText and U.From36(spellText)
+			if s then
+				local craft = st.crafts[s] or { s = s, mats = DecodeMats(matsText), by = {} }
+				st.crafts[s] = craft
+				craft.by[#craft.by + 1] = who
+			end
+		end
+	end
+
+	-- Requests (to a holder, or to the guild: guild = true and no holder; an
+	-- enchant has s, not i) and what was given for them.
+	for _, rec in ipairs(records) do
+		if rec.k == "ask" or rec.k == "need" then
 			local a = {
-				id = rec.id, rec = rec, asker = Canon(g, rec.a), holder = ns.Stats.Canon(g, rec.h),
-				i = rec.i, c = rec.c, r = rec.r, t = rec.t, given = 0, gives = {},
+				id = rec.id, rec = rec, asker = Canon(g, rec.a), holder = rec.h and ns.Stats.Canon(g, rec.h),
+				guild = rec.k == "need" or nil, i = rec.i, s = rec.s, c = rec.c, r = rec.r, t = rec.t, given = 0,
+				gives = {}, unconfirmed = {},
 			}
 			st.asks[rec.id] = a
 			st.askList[#st.askList + 1] = a
 		end
 	end
 	for _, rec in ipairs(records) do
-		local a = rec.k == "give" and not dropped[rec.id] and st.asks[rec.ref]
-		if a and Canon(g, rec.a) == a.holder and rec.i == a.i and ns.Stats.Canon(g, rec.n) == a.asker then
-			local c = min(rec.c, a.c - a.given)
-			if c > 0 then
-				a.given = a.given + c
-				local give = { id = rec.id, rec = rec, holder = a.holder, asker = a.asker, i = a.i, c = c, t = rec.t, w = rec.w, ask = a }
-				a.gives[#a.gives + 1] = give
-				a.lastGive = rec.t
-				st.gives[#st.gives + 1] = give
+		local a = (rec.k == "give" and not dropped[rec.id]) and st.asks[rec.ref] or nil
+		if a then
+			local giver = Canon(g, rec.a)
+			local same = a.s and rec.s == a.s or (not a.s and rec.i == a.i)
+			local fits = same and ns.Stats.Canon(g, rec.n) == a.asker
+				and (a.guild and giver ~= a.asker or giver == a.holder)
+			if fits and a.guild and rec.w == "x" and not confirmed[rec.id] then
+				-- Marked by hand: waits for whoever asked to say they got it.
+				a.unconfirmed[#a.unconfirmed + 1] = { id = rec.id, rec = rec, giver = giver, c = rec.c, t = rec.t }
+			elseif fits then
+				local c = min(rec.c, a.c - a.given)
+				if c > 0 then
+					a.given = a.given + c
+					local give = {
+						id = rec.id, rec = rec, holder = giver, asker = a.asker, i = a.i, s = a.s, m = rec.m, c = c,
+						t = rec.t, w = rec.w, ask = a,
+					}
+					a.gives[#a.gives + 1] = give
+					a.lastGive = rec.t
+					st.gives[#st.gives + 1] = give
+				end
 			end
 		end
 	end
 	for _, a in ipairs(st.askList) do
 		local drop = dropped[a.id]
-		local listing = st.listings[a.holder .. "|" .. a.i]
+		local listing = a.holder and st.listings[a.holder .. "|" .. a.i]
 		if drop then
 			local who = Canon(g, drop.a)
 			a.state = who == a.asker and "cancelled" or who == a.holder and "declined" or "removed"
 			a.closedAt, a.closedBy, a.note = drop.t, drop.a, drop.r
 		elseif a.given >= a.c then
 			a.state, a.closedAt = "done", a.lastGive
+		elseif a.guild then
+			a.state = "open"
+			a.inBank = a.i and H.DepositedSince(g, a.i, a.t) or 0
 		elseif not listing or listing.c == 0 then
 			a.state = "gone"
 			a.why = listing and listing.w
@@ -264,6 +362,150 @@ function H.State(g)
 	end
 	cache[g] = st
 	return st
+end
+
+-- How many of an item went into the guild bank since a moment (the log
+-- gives the hour, so a deposit that may have come after it counts).
+function H.DepositedSince(g, id, t)
+	local count = 0
+	ns.Store.Each(g, function(e, tab)
+		if tab ~= ns.Store.MONEY and e.k == "d" and e.i == id and e.hi >= t then
+			count = count + e.c
+		end
+	end)
+	return count
+end
+
+-- Open requests to the guild for an item, oldest first.
+function H.Needs(g, id)
+	local list = {}
+	for _, a in ipairs(H.State(g).askList) do
+		if a.guild and a.open and (not id or a.i == id) then
+			list[#list + 1] = a
+		end
+	end
+	table.sort(list, function(a, b) return Before(a.rec, b.rec) end)
+	return list
+end
+
+-- An enchant's name, from its spell.
+function H.EnchantName(s)
+	local name
+	if C_Spell and C_Spell.GetSpellName then
+		name = C_Spell.GetSpellName(s)
+	elseif GetSpellInfo then
+		name = GetSpellInfo(s)
+	end
+	return Clean(name) or ("enchant " .. tostring(s))
+end
+
+function H.EnchantIcon(s)
+	if C_Spell and C_Spell.GetSpellTexture then
+		return C_Spell.GetSpellTexture(s)
+	elseif GetSpellInfo then
+		return (select(3, GetSpellInfo(s)))
+	end
+end
+
+-- What a request, give or record is for: "2x [Flask]" or "[Enchant Weapon - Crusader]".
+local function Thing(rec, count)
+	if rec.s then
+		return "[" .. H.EnchantName(rec.s) .. "]"
+	end
+	return ItemText(rec.i, count or rec.c)
+end
+H.Thing = Thing
+
+-- Whether a member (name key) knows an enchant, by their craft record.
+function H.Knows(g, key, s)
+	local craft = H.State(g).crafts[s]
+	if craft then
+		for _, who in ipairs(craft.by) do
+			if who == key then
+				return true
+			end
+		end
+	end
+	return false
+end
+
+-- "4x Large Brilliant Shard, 2x Righteous Orb"
+function H.MatsText(mats)
+	local parts = {}
+	for _, m in ipairs(mats) do
+		parts[#parts + 1] = ItemText(m.id, m.n)
+	end
+	return table.concat(parts, ", ")
+end
+
+-- What a give is worth in points (before the withdrawal share), and
+-- whether some item's value is still loading: an enchant's by the
+-- materials the enchanter supplied.
+function H.GiveValue(g, give)
+	if give.s then
+		local total, loading = 0, false
+		for _, m in ipairs(DecodeMats(give.m)) do
+			local per = ns.Values.PerItem(g, m.id, give.t)
+			if per then
+				total = total + per * m.n
+			else
+				loading = true
+			end
+		end
+		return total, loading
+	end
+	local per = ns.Values.PerItem(g, give.i, give.t)
+	if not per then
+		return 0, true
+	end
+	return per * give.c, false
+end
+
+-- How many items a give counts as: an enchant's materials.
+function H.GiveCount(give)
+	if give.s then
+		local n = 0
+		for _, m in ipairs(DecodeMats(give.m)) do
+			n = n + m.n
+		end
+		return n
+	end
+	return give.c
+end
+
+-- What an enchant's materials are worth.
+function H.MatsValue(g, mats)
+	local total = 0
+	for _, m in ipairs(mats) do
+		total = total + (ns.Values.PerItem(g, m.id) or 0) * m.n
+	end
+	return total
+end
+
+-- Requests to the guild the player could fill: items from their bags (or
+-- bank), enchants they know.
+function H.Fillable(g)
+	local me, list = Me(g), {}
+	for _, a in ipairs(H.Needs(g)) do
+		if a.asker ~= me and (a.s and H.Knows(g, me, a.s) or (a.i and H.Owned(a.i) > 0)) then
+			list[#list + 1] = a
+		end
+	end
+	return list
+end
+
+-- Handovers marked by hand for the player's requests, waiting for them to
+-- say they got them: { a (the request), u (the give) }.
+function H.ToConfirm(g)
+	local me, list = Me(g), {}
+	for _, a in ipairs(H.Needs(g)) do
+		if a.asker == me then
+			for _, u in ipairs(a.unconfirmed) do
+				list[#list + 1] = { a = a, u = u }
+			end
+		end
+	end
+	return list
 end
 
 -- What each member holds of an item, most first.
@@ -303,6 +545,7 @@ local STATES = {
 }
 local HOW_TEXT = { t = L["by trade"], m = L["by mail"], x = L["by hand"] }
 H.HOW_TEXT = HOW_TEXT
+H.HOW_ENCHANT = L["Open a trade with them, enchant their item in the trade window's bottom slot, and trade: Guild Donor marks it given (/donor held)."]
 
 -- A request's state in words.
 function H.StateText(a)
@@ -318,6 +561,14 @@ function H.StateText(a)
 	elseif a.given > 0 then
 		text = text .. " " .. L["(%d of %d given)"]:format(a.given, a.c)
 	end
+	if a.guild and a.open then
+		if #a.unconfirmed > 0 then
+			text = text .. ", " .. L["given by hand, to confirm"]
+		end
+		if (a.inBank or 0) > 0 then
+			text = text .. ", " .. L["in the guild bank"]
+		end
+	end
 	return text
 end
 
@@ -327,16 +578,46 @@ end
 
 local told = {} -- [ask id] = true: the holder has been told about it this session
 
+-- Whether the player wants a kind of message (Settings, "Messages in
+-- chat"): asks, fill, updates, login or sound.
+local function Wants(option)
+	return not (ns.db and ns.db.options[option] == false)
+end
+H.Wants = Wants
+
 local function Ping()
-	if PlaySound and SOUNDKIT and SOUNDKIT.TELL_MESSAGE then
+	if Wants("sound") and PlaySound and SOUNDKIT and SOUNDKIT.TELL_MESSAGE then
 		PlaySound(SOUNDKIT.TELL_MESSAGE)
 	end
 end
 
 -- "Mage Jones asks for 2x [Flask] (for Saturday)"
 local function AskText(g, a)
-	return L["%s asks for %s%s"]:format(ns.Stats.DisplayName(g, a.asker), ItemText(a.i, a.c - a.given),
+	return L["%s asks for %s%s"]:format(ns.Stats.DisplayName(g, a.asker), Thing(a, a.c - a.given),
 		a.r and (" (" .. a.r .. ")") or "")
+end
+
+-- Whether a give counts for its request ("counts"), waits for whoever
+-- asked to confirm it ("waits"), or neither.
+local function GiveState(a, id)
+	for _, give in ipairs(a.gives) do
+		if give.id == id then
+			return "counts"
+		end
+	end
+	for _, u in ipairs(a.unconfirmed) do
+		if u.id == id then
+			return "waits"
+		end
+	end
+end
+
+-- "Request to the guild: Mage Jones asks for 2x [Flask] (for Saturday), and you have 5."
+local function NeedText(g, a)
+	if a.s then
+		return L["Request to the guild: %s, and you know it."]:format(AskText(g, a))
+	end
+	return L["Request to the guild: %s, and you have %d."]:format(AskText(g, a), H.Owned(a.i))
 end
 
 -- Tells the player about records that concern them.
@@ -346,38 +627,61 @@ local function Tell(g, records)
 	local function Name(key)
 		return ns.Stats.DisplayName(g, key)
 	end
+	local news = Wants("updates") -- what happens to the player's own requests and handovers
 	for _, rec in ipairs(records) do
 		local who = Canon(g, rec.a)
 		if who ~= me then
 			if rec.k == "ask" then
 				local a = st.asks[rec.id]
-				if a and a.open and a.holder == me and not told[a.id] then
+				if a and a.open and a.holder == me and not told[a.id] and Wants("asks") then
 					told[a.id] = true
 					U.Print(L["Request: %s. Trade or mail it to them and Guild Donor marks it given (/donor held)."],
 						AskText(g, a))
 					Ping()
 				end
-			elseif rec.k == "give" then
-				local a = st.asks[rec.ref]
-				if a and a.asker == me and not st.dropped[rec.id] then
-					U.Print(L["%s gave you %s %s."], Name(a.holder), ItemText(rec.i, rec.c), HOW_TEXT[rec.w] or "")
+			elseif rec.k == "need" then
+				-- Only guild mates who have it, or know the enchant, are told.
+				local a = st.asks[rec.id]
+				if a and a.open and not told[a.id] and (a.s and H.Knows(g, me, a.s) or (a.i and H.Owned(a.i) > 0))
+					and Wants("fill") then
+					told[a.id] = true
+					U.Print(NeedText(g, a) .. " " .. (a.s and H.HOW_ENCHANT or L["Trade or mail it to them and Guild Donor marks it given (/donor held)."]))
+					Ping()
 				end
-			elseif rec.k == "drop" then
+			elseif rec.k == "give" and news then
+				local a = st.asks[rec.ref]
+				local state = a and a.asker == me and GiveState(a, rec.id)
+				if state == "waits" then
+					U.Print(L["%s says they gave you %s. If you got it, click Got it on the Held page so it counts (/donor held)."],
+						Name(who), Thing(rec))
+					Ping()
+				elseif state == "counts" then
+					U.Print(L["%s gave you %s %s."], Name(who), Thing(rec), HOW_TEXT[rec.w] or "")
+				end
+			elseif rec.k == "got" and news then
+				local give = g.held[rec.ref]
+				if give and Canon(g, give.a) == me and st.confirmed[rec.ref] == rec then
+					U.Print(L["%s says they got %s from you; it counts now."], Name(who), Thing(give))
+				end
+			elseif rec.k == "drop" and news then
 				local target = g.held[rec.ref]
 				local a = st.asks[rec.ref]
 				if a and a.asker == me and st.dropped[rec.ref] == rec then
 					if a.state == "declined" then
-						U.Print(L["%s declined your request for %s."], Name(a.holder), ItemText(a.i, a.c))
+						U.Print(L["%s declined your request for %s."], Name(a.holder), Thing(a))
 					else
-						U.Print(L["%s (an officer) removed your request for %s."], rec.a, ItemText(a.i, a.c))
+						U.Print(L["%s (an officer) removed your request for %s."], rec.a, Thing(a))
 					end
 				elseif target and target.k == "hold" and Canon(g, target.a) == me and st.dropped[rec.ref] == rec then
 					U.Print(L["%s (an officer) took %s off the held list."], rec.a, ItemText(target.i))
+				elseif target and target.k == "give" and st.dropped[rec.ref] == rec and Canon(g, target.a) == me
+					and who == ns.Stats.Canon(g, target.n) then
+					U.Print(L["%s says they didn't get %s from you, so it doesn't count."], Name(who), Thing(target))
 				elseif target and target.k == "give" and st.dropped[rec.ref] == rec
 					and (ns.Stats.Canon(g, target.n) == me or Canon(g, target.a) == me) then
-					U.Print(L["%s took back the handover of %s; it no longer counts for points."], rec.a, ItemText(target.i, target.c))
+					U.Print(L["%s took back the handover of %s; it no longer counts for points."], rec.a, Thing(target))
 				end
-			elseif rec.k == "hold" and rec.c == 0 then
+			elseif rec.k == "hold" and rec.c == 0 and news then
 				for _, a in ipairs(st.askList) do
 					if a.state == "gone" and a.asker == me and a.holder == who and a.i == rec.i and a.closedAt == rec.t then
 						if rec.w == "b" then
@@ -390,6 +694,22 @@ local function Tell(g, records)
 			end
 		end
 	end
+end
+
+-- Only an enchanter's newest craft record is kept: true when rec is newer
+-- than the one kept for its author (which then goes), so it should be kept.
+-- Everyone keeping only the newest lets the sets of records agree again.
+function H.KeepCraft(g, rec)
+	local author = Canon(g, rec.a)
+	for id, old in pairs(g.held) do
+		if old.k == "craft" and id ~= rec.id and Canon(g, old.a) == author then
+			if Before(rec, old) then
+				return false
+			end
+			g.held[id] = nil
+		end
+	end
+	return true
 end
 
 -- Takes records that came from a sender (their name as the message gave
@@ -405,8 +725,10 @@ function H.Receive(g, records, sender)
 	for _, rec in ipairs(records) do
 		if H.Valid(rec) and not g.held[rec.id] then
 			if officer or Canon(g, rec.a) == from then
-				g.held[rec.id] = rec
-				added[#added + 1] = rec
+				if rec.k ~= "craft" or H.KeepCraft(g, rec) then
+					g.held[rec.id] = rec
+					added[#added + 1] = rec
+				end
 			else
 				ns.Debug("held record by %s from %s ignored", tostring(rec.a), tostring(sender))
 			end
@@ -451,6 +773,9 @@ local function Add(rec)
 		if rec.r == "" then
 			rec.r = nil
 		end
+	end
+	if rec.k == "craft" then
+		H.KeepCraft(g, rec)
 	end
 	g.held[rec.id] = rec
 	cache[g] = nil
@@ -546,22 +871,124 @@ function H.Ask(holder, id, count, note)
 	return rec
 end
 
--- The holder hands over count for a request (how: "t", "m" or "x"); the
--- listing goes down by as many.
-function H.Give(askID, count, how)
+-- The enchant a link stands for: "|Henchant:20034|h..." (or a spell link).
+function H.ParseEnchant(text)
+	if type(text) ~= "string" then
+		return nil
+	end
+	return tonumber(text:match("enchant:(%d+)") or text:match("spell:(%d+)") or "")
+end
+
+-- Asks the guild for an enchant (by its spell): enchanters who know it are told.
+function H.NeedEnchant(s, note)
+	local g = ns.guild
+	if not g then
+		U.Print(L["You are not in a guild."])
+		return nil
+	end
+	if type(s) ~= "number" then
+		U.Print(L["Pick an enchant on the Enchants page, or shift-click an enchant's link."])
+		return nil
+	end
+	local me = Me(g)
+	for _, a in ipairs(H.Needs(g)) do
+		if a.s == s and a.asker == me then
+			U.Print(L["You already asked the guild for %s."], Thing({ s = s }))
+			return nil
+		end
+	end
+	local rec = Add({ k = "need", s = s, c = 1, r = note })
+	if rec then
+		local craft = H.State(g).crafts[s]
+		if craft then
+			U.Print(L["You asked the guild for %s (it takes %s). Enchanters who know it are told."], Thing(rec),
+				H.MatsText(craft.mats))
+		else
+			U.Print(L["You asked the guild for %s. No guild enchanter with Guild Donor has shown they know it yet."],
+				Thing(rec))
+		end
+	end
+	return rec
+end
+
+-- Asks the whole guild for count of an item that nobody holds: anyone may
+-- fill it, and guild mates who have it are told. (An enchant's link asks
+-- for that enchant.)
+function H.Need(id, count, note)
+	local g = ns.guild
+	if not g then
+		U.Print(L["You are not in a guild."])
+		return nil
+	end
+	if type(id) == "string" and not id:find("item:", 1, true) and H.ParseEnchant(id) then
+		return H.NeedEnchant(H.ParseEnchant(id), note)
+	end
+	id = U.ParseItem(id)
+	count = tonumber(count) or 1
+	if not id then
+		U.Print(L["Shift-click an item, in your bags or in chat, to put it in the Item box."])
+		return nil
+	end
+	if count ~= floor(count) or count < 1 or count > MAX_COUNT then
+		U.Print(L["Give how many you need, like 1."])
+		return nil
+	end
+	if not ns.Values.Depositable(id) then
+		U.Print(L["%s binds to whoever has it, so it can't be given to a guild mate."], ItemText(id))
+		return nil
+	end
+	local holders = H.ForItem(g, id)
+	if #holders > 0 then
+		U.Print(L["%s holds %s for the guild: ask them for it on the Held page."],
+			ns.Stats.DisplayName(g, holders[1].holder), ItemText(id))
+		return nil
+	end
+	local me = Me(g)
+	for _, a in ipairs(H.Needs(g, id)) do
+		if a.asker == me then
+			U.Print(L["You already asked the guild for %s."], ItemText(id))
+			return nil
+		end
+	end
+	local rec = Add({ k = "need", i = id, c = count, r = note })
+	if rec then
+		U.Print(L["You asked the guild for %s. Guild mates who have it are told."], ItemText(id, count))
+		local inBank = ns.Bank.Holding(g, id)
+		if inBank > 0 then
+			U.Print(L["(The guild bank had %d when last read, if your rank may take it out.)"], inBank)
+		end
+	end
+	return rec
+end
+
+-- Hands over count for a request (how: "t", "m" or "x"): the holder for a
+-- request to them (their listing goes down by as many), or anyone but
+-- whoever asked for a request to the guild (marked by hand, it counts once
+-- whoever asked says they got it). An enchant is given by an enchanter who
+-- knows it, with mats the materials they supplied (all of them by default).
+function H.Give(askID, count, how, mats)
 	local g = ns.guild
 	if not g then
 		return nil
 	end
 	local st = H.State(g)
 	local a = st.asks[askID]
-	if not a or not a.open or a.holder ~= Me(g) then
+	local me = Me(g)
+	if not a or not a.open or not (a.holder == me or (a.guild and a.asker ~= me))
+		or (a.s and not H.Knows(g, me, a.s)) then
 		U.Print(L["That request isn't waiting on you."])
 		return nil
 	end
+	how = how or "x"
 	count = U.Clamp(floor(tonumber(count) or (a.c - a.given)), 1, a.c - a.given)
-	local listing = st.listings[a.holder .. "|" .. a.i]
-	local rec = Add({ k = "give", ref = a.id, n = a.asker, i = a.i, c = count, w = how or "x" })
+	local listing = a.holder and st.listings[a.holder .. "|" .. a.i]
+	local rec
+	if a.s then
+		mats = mats or st.crafts[a.s].mats
+		rec = Add({ k = "give", ref = a.id, n = a.asker, s = a.s, c = 1, w = how, m = EncodeMats(mats) })
+	else
+		rec = Add({ k = "give", ref = a.id, n = a.asker, i = a.i, c = count, w = how })
+	end
 	if rec and listing then
 		Add({ k = "hold", i = a.i, c = max(0, listing.c - count), r = listing.r, w = "f" })
 		-- What was handed over is expected to leave the bags; anything more
@@ -570,11 +997,34 @@ function H.Give(askID, count, how)
 			seen[a.i] = seen[a.i] - count
 		end
 	end
-	if rec then
-		U.Print(L["%s given to %s %s; their request is marked given."], ItemText(a.i, count),
-			ns.Stats.DisplayName(g, a.asker), HOW_TEXT[how or "x"])
+	if rec and a.guild and how == "x" then
+		U.Print(L["%s marked as given to %s; it counts once they say they got it."], Thing(a, count),
+			ns.Stats.DisplayName(g, a.asker))
+	elseif rec then
+		U.Print(L["%s given to %s %s; their request is marked given."], Thing(a, count),
+			ns.Stats.DisplayName(g, a.asker), HOW_TEXT[how])
 	end
 	return rec
+end
+
+-- Whoever asked the guild says they got what someone marked as given by
+-- hand (Confirm), or that they didn't (Deny).
+local function Unconfirmed(giveID)
+	local g = ns.guild
+	local give = g and g.held[giveID]
+	local a = give and H.State(g).asks[give.ref]
+	if not a or a.asker ~= Me(g) or GiveState(a, giveID) ~= "waits" then
+		return nil
+	end
+	return a
+end
+
+function H.Confirm(giveID)
+	return Unconfirmed(giveID) and Add({ k = "got", ref = giveID }) or nil
+end
+
+function H.Deny(giveID)
+	return Unconfirmed(giveID) and Add({ k = "drop", ref = giveID }) or nil
 end
 
 local function Drop(ref, reason)
@@ -675,14 +1125,23 @@ local function Handed(to, items, how)
 	end
 	to = ns.Stats.Canon(g, to)
 	local me = Me(g)
+	if to == me then
+		return
+	end
 	for id, count in pairs(items) do
+		-- Their requests to the player as holder first, then to the guild.
 		local asks = {}
 		for _, a in ipairs(H.State(g).askList) do
-			if a.open and a.holder == me and a.asker == to and a.i == id then
+			if a.open and (a.holder == me or a.guild) and a.asker == to and a.i == id then
 				asks[#asks + 1] = a
 			end
 		end
-		table.sort(asks, function(a, b) return Before(a.rec, b.rec) end)
+		table.sort(asks, function(a, b)
+			if (a.guild or false) ~= (b.guild or false) then
+				return not a.guild
+			end
+			return Before(a.rec, b.rec)
+		end)
 		local left = count
 		for _, a in ipairs(asks) do
 			local c = min(left, a.c - a.given)
@@ -705,6 +1164,84 @@ local function TradeItems()
 		end
 	end
 	return items
+end
+
+-- What the trade partner puts in (slots 1-6), and whether they have an
+-- item in the bottom slot, the one an enchant goes on.
+local function PartnerItems()
+	local items = {}
+	for slot = 1, (MAX_TRADABLE_ITEMS or 6) do
+		local link = Clean(GetTradeTargetItemLink and GetTradeTargetItemLink(slot))
+		local id = link and U.ParseItem(link)
+		if id then
+			local _, _, count = GetTradeTargetItemInfo(slot)
+			items[id] = (items[id] or 0) + max(1, tonumber(Clean(count)) or 1)
+		end
+	end
+	return items
+end
+
+local function PartnerEnchantSlot()
+	return Clean(GetTradeTargetItemLink and GetTradeTargetItemLink((MAX_TRADABLE_ITEMS or 6) + 1)) ~= nil
+end
+
+-- Materials an asker traded to the enchanter count as theirs for this
+-- long: they are usually handed over in a trade just before the enchant.
+-- g.supplied[name key] = { { id, n, at } }, kept with the saved data.
+local SUPPLIED_FOR = 7200
+
+local function Supplied(g, from, items)
+	g.supplied = g.supplied or {}
+	local now = U.Now()
+	local list = {}
+	for _, e in ipairs(g.supplied[from] or {}) do
+		if e.n > 0 and now - e.at <= SUPPLIED_FOR then
+			list[#list + 1] = e
+		end
+	end
+	for id, n in pairs(items or {}) do
+		list[#list + 1] = { id = id, n = n, at = now }
+	end
+	g.supplied[from] = #list > 0 and list or nil
+	return list
+end
+
+-- The materials left for the enchanter once what the asker supplied is
+-- taken off (and used up).
+local function EnchanterMats(g, from, mats)
+	local list = Supplied(g, from)
+	local left = {}
+	for _, m in ipairs(mats) do
+		local need = m.n
+		for _, e in ipairs(list) do
+			if need > 0 and e.id == m.id and e.n > 0 then
+				local take = min(e.n, need)
+				e.n, need = e.n - take, need - take
+			end
+		end
+		if need > 0 then
+			left[#left + 1] = { id = m.id, n = need }
+		end
+	end
+	Supplied(g, from) -- (drops what is used up)
+	return left
+end
+
+-- An enchant the player gave a trade partner (name key): fills their
+-- oldest open request to the guild for it.
+local function Enchanted(to, s)
+	local g = ns.guild
+	if not g then
+		return
+	end
+	to = ns.Stats.Canon(g, to)
+	for _, a in ipairs(H.Needs(g)) do
+		if a.s == s and a.asker == to then
+			local craft = H.State(g).crafts[s]
+			H.Give(a.id, 1, "t", EnchanterMats(g, to, craft and craft.mats or {}))
+			return
+		end
+	end
 end
 
 local function MailItems()
@@ -742,7 +1279,7 @@ function H.Check()
 			local before = seen[listing.i]
 			seen[listing.i] = now
 			if before and now < before and now < listing.c then
-				if Add({ k = "hold", i = listing.i, c = now, r = listing.r, w = bank }) then
+				if Add({ k = "hold", i = listing.i, c = now, r = listing.r, w = bank }) and Wants("updates") then
 					if bank == "b" then
 						U.Print(L["You put %s in the guild bank; %d still held for the guild."], ItemText(listing.i), now)
 					else
@@ -768,7 +1305,7 @@ H.Later = Later
 local events = {}
 
 function events.TRADE_SHOW()
-	trade = { partner = UnitKey("NPC"), items = {} }
+	trade = { partner = UnitKey("NPC"), items = {}, received = {} }
 end
 
 function events.TRADE_PLAYER_ITEM_CHANGED()
@@ -777,10 +1314,30 @@ function events.TRADE_PLAYER_ITEM_CHANGED()
 	end
 end
 
+function events.TRADE_TARGET_ITEM_CHANGED()
+	if trade then
+		trade.received = PartnerItems()
+		trade.slot = PartnerEnchantSlot()
+	end
+end
+
 function events.TRADE_ACCEPT_UPDATE()
 	if trade then
 		trade.items = TradeItems()
+		trade.received = PartnerItems()
+		trade.slot = PartnerEnchantSlot()
 		trade.partner = trade.partner or UnitKey("NPC")
+	end
+end
+
+-- An enchant the player casts while trading, if it's one they know, goes
+-- on the partner's item in the bottom slot.
+function events.UNIT_SPELLCAST_SUCCEEDED(unit, _, spellID)
+	local s = Clean(spellID)
+	local g = ns.guild
+	if trade and unit == "player" and type(s) == "number" and g and H.Knows(g, Me(g), s) then
+		trade.enchant = s
+		trade.slot = PartnerEnchantSlot()
 	end
 end
 
@@ -805,8 +1362,13 @@ function events.UI_INFO_MESSAGE(...)
 		if select(i, ...) == ERR_TRADE_COMPLETE and ERR_TRADE_COMPLETE then
 			local done = trade
 			trade = nil
-			if done and done.partner then
+			if done and done.partner and ns.guild then
+				-- What they handed over first: materials they supplied themselves.
+				Supplied(ns.guild, ns.Stats.Canon(ns.guild, done.partner), done.received)
 				Handed(done.partner, done.items, "t")
+				if done.enchant and done.slot then
+					Enchanted(done.partner, done.enchant)
+				end
 			end
 			busyUntil = GetTime() + AFTER_HANDOVER
 			Later(AFTER_HANDOVER + 0.5)
@@ -872,11 +1434,13 @@ function H.MailboxOpen()
 end
 
 -- At a mailbox: a mail to whoever asked, with the item attached from the
--- bags, for the holder to send (sending it marks the request given).
+-- bags, for the holder (or anyone, for a request to the guild) to send
+-- (sending it marks the request given).
 function H.MailTo(askID)
 	local g = ns.guild
 	local a = g and H.State(g).asks[askID]
-	if not a or not a.open or a.holder ~= Me(g) then
+	local me = g and Me(g)
+	if not a or not a.open or not (a.holder == me or (a.guild and a.asker ~= me)) then
 		U.Print(L["That request isn't waiting on you."])
 		return false
 	end
@@ -992,32 +1556,204 @@ local function Remind()
 	reminded = true
 	C_Timer.After(REMIND_AFTER, function()
 		local g = ns.guild
-		if not g then
+		if not g or not Wants("login") then
 			return
 		end
-		local list = {}
-		for _, a in ipairs(H.Waiting(g)) do
-			if not told[a.id] then
-				list[#list + 1] = a
+		local said = false
+		local function Section(header, list, Line)
+			if #list == 0 then
+				return
+			end
+			said = true
+			U.Print(header)
+			for i, entry in ipairs(list) do
+				if i > MOST_REMINDED then
+					U.Print("  " .. L["and %d more"]:format(#list - MOST_REMINDED))
+					break
+				end
+				U.Print("  " .. Line(entry))
 			end
 		end
-		if #list == 0 then
-			return
-		end
-		table.sort(list, function(a, b) return a.t < b.t end)
-		U.Print(L["%s for items you hold for the guild:"], U.Plural(#list, L["request is waiting"], L["requests are waiting"]))
-		for i, a in ipairs(list) do
-			if i > MOST_REMINDED then
-				U.Print("  " .. L["and %d more"], #list - MOST_REMINDED)
-				break
+		local function Untold(list)
+			local out = {}
+			for _, a in ipairs(list) do
+				if not told[a.id] then
+					out[#out + 1] = a
+				end
 			end
-			U.Print("  " .. AskText(g, a))
+			table.sort(out, function(a, b) return a.t < b.t end)
+			return out
 		end
-		U.Print(L["Trade or mail it to them and Guild Donor marks it given (/donor held)."])
-		Ping()
+		-- (Each part only if the player wants that kind of message.)
+		local waiting = Wants("asks") and Untold(H.Waiting(g)) or {}
+		local fillable = Wants("fill") and Untold(H.Fillable(g)) or {}
+		Section(L["%s for items you hold for the guild:"]:format(U.Plural(#waiting, L["request is waiting"],
+			L["requests are waiting"])), waiting, function(a) return AskText(g, a) end)
+		Section(L["Requests to the guild you could fill:"], fillable, function(a)
+			return AskText(g, a) .. " " .. (a.s and L["(you know it)"] or L["(you have %d)"]:format(H.Owned(a.i)))
+		end)
+		if said then
+			U.Print(L["Trade or mail it to them and Guild Donor marks it given (/donor held)."])
+		end
+		Section(L["Say whether you got these (Got it on the Held page):"], Wants("updates") and H.ToConfirm(g) or {}, function(e)
+			return L["%s says they gave you %s"]:format(ns.Stats.DisplayName(g, e.u.giver), Thing(e.a, e.u.c))
+		end)
+		if said then
+			Ping()
+		end
 	end)
 end
 ns.On("CHANGED", Remind)
+
+-- Whoever asked the guild is told when some of it goes into the guild bank
+-- (their rank may let them take it out); the request stays open.
+local bankTold = {} -- [request id] = how many in the bank they were told of
+ns.On("CHANGED", function(g)
+	if g ~= ns.guild then
+		return
+	end
+	local me = Me(g)
+	for _, a in ipairs(H.Needs(g)) do
+		if a.asker == me and (a.inBank or 0) > (bankTold[a.id] or 0) then
+			bankTold[a.id] = a.inBank
+			if Wants("updates") then
+				U.Print(L["%s, which you asked the guild for, is in the guild bank now: %d since you asked."], ItemText(a.i),
+					a.inBank)
+			end
+		end
+	end
+end)
+
+--------------------------------------------------------------------------------
+-- The player's enchants, read from their own Enchanting window
+--------------------------------------------------------------------------------
+
+-- Forever (the Retail client): learned recipes that enchant, with the
+-- materials they always take.
+local function ReadRecipesModern()
+	local T = C_TradeSkillUI
+	if (T.IsTradeSkillLinked and T.IsTradeSkillLinked()) or (T.IsTradeSkillGuild and T.IsTradeSkillGuild())
+		or (T.IsNPCCrafting and T.IsNPCCrafting()) then
+		return nil -- someone else's
+	end
+	local basic = Enum.CraftingReagentType and Enum.CraftingReagentType.Basic
+	local found = {}
+	for _, recipeID in ipairs(T.GetAllRecipeIDs() or {}) do
+		local info = T.GetRecipeInfo(recipeID)
+		if info and info.learned and info.isEnchantingRecipe then
+			local mats = {}
+			local schematic = T.GetRecipeSchematic(recipeID, false)
+			for _, slot in ipairs(schematic and schematic.reagentSlotSchematics or {}) do
+				local reagent = slot.reagents and slot.reagents[1]
+				if slot.required ~= false and (slot.reagentType == nil or slot.reagentType == basic) and reagent
+					and reagent.itemID and (slot.quantityRequired or 0) > 0 then
+					mats[#mats + 1] = { id = reagent.itemID, n = slot.quantityRequired }
+				end
+			end
+			found[recipeID] = mats
+		end
+	end
+	return found
+end
+
+-- Anniversary: the recipes on show whose link is an enchant and that make
+-- no item.
+local function ReadRecipesClassic()
+	if IsTradeSkillLinked and IsTradeSkillLinked() then
+		return nil
+	end
+	local found = {}
+	for index = 1, (GetNumTradeSkills() or 0) do
+		local _, kind = GetTradeSkillInfo(index)
+		local recipe = kind ~= "header" and kind ~= "subheader" and GetTradeSkillRecipeLink(index)
+		local s = recipe and tonumber(recipe:match("enchant:(%d+)") or "")
+		local made = GetTradeSkillItemLink(index)
+		if s and not (made and made:find("item:", 1, true)) then
+			local mats = {}
+			for r = 1, (GetTradeSkillNumReagents(index) or 0) do
+				local _, _, n = GetTradeSkillReagentInfo(index, r)
+				local id = U.ParseItem(GetTradeSkillReagentItemLink(index, r))
+				if id and (n or 0) > 0 then
+					mats[#mats + 1] = { id = id, n = n }
+				end
+			end
+			found[s] = mats
+		end
+	end
+	return found
+end
+
+-- What the player's craft record says they know: [spell] = mats.
+local function MyEnchants(g)
+	local me, mine = Me(g), {}
+	for s, craft in pairs(H.State(g).crafts) do
+		for _, who in ipairs(craft.by) do
+			if who == me then
+				mine[s] = craft.mats
+			end
+		end
+	end
+	return mine
+end
+
+-- Reads the window and shares what is new. Enchants not on show (a filter,
+-- a collapsed group) are kept from before.
+function H.ScanEnchants()
+	local g = ns.guild
+	if not g then
+		return
+	end
+	local found
+	if C_TradeSkillUI and C_TradeSkillUI.GetAllRecipeIDs then
+		found = ReadRecipesModern()
+	elseif GetNumTradeSkills then
+		found = ReadRecipesClassic()
+	end
+	if not found or next(found) == nil then
+		return
+	end
+	local mine = MyEnchants(g)
+	local changed = false
+	for s, mats in pairs(found) do
+		if not mine[s] or EncodeMats(mine[s]) ~= EncodeMats(mats) then
+			changed = true
+			mine[s] = mats
+		end
+	end
+	if not changed then
+		return
+	end
+	local spells = {}
+	for s in pairs(mine) do
+		spells[#spells + 1] = s
+	end
+	table.sort(spells)
+	local parts = {}
+	for i, s in ipairs(spells) do
+		parts[i] = U.To36(s) .. "-" .. EncodeMats(mine[s])
+	end
+	local text = table.concat(parts, "/")
+	if #text > MAX_CRAFT_TEXT then
+		return
+	end
+	if Add({ k = "craft", m = text }) and Wants("updates") then
+		U.Print(L["Guild Donor knows your %d enchants now: guild mates can ask you for them on the Enchants page."], #spells)
+	end
+end
+
+local scanTimer
+local function ScanSoon()
+	if scanTimer then
+		scanTimer:Cancel()
+	end
+	scanTimer = C_Timer.NewTimer(1, function()
+		scanTimer = nil
+		H.ScanEnchants()
+	end)
+end
+events.TRADE_SKILL_SHOW = ScanSoon
+events.TRADE_SKILL_LIST_UPDATE = ScanSoon
+events.TRADE_SKILL_UPDATE = ScanSoon
 
 -- Bags are counted once the guild is known too (it can come after the
 -- first bag events at login), so a drop after that is seen.

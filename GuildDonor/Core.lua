@@ -105,16 +105,70 @@ end
 -- Telling the player about their own points
 --------------------------------------------------------------------------------
 
-ns.On("SCANNED", function(g, count, mine)
-	if not ns.db.options.notify or mine == 0 then
+-- While the guild bank is open, the points of your own deposits and
+-- withdrawals add up quietly (taking items out to restack them and putting
+-- them back would otherwise be a message each time), and one summary goes
+-- out a moment after it closes, once the last reads are in.
+local SUMMARY_WAIT = 3
+local visit -- { gained, spent }: this visit's points so far
+local summaryTimer
+
+local function Summary(g)
+	local v = visit
+	visit = nil
+	if not v or not ns.db.options.notify or not g then
 		return
+	end
+	local net = v.gained - v.spent
+	local text
+	if U.Points(net) == "0" then
+		text = L["Guild bank: your points didn't change (%s in, %s out)."]:format(U.Points(v.gained),
+			U.Points(v.spent))
+	else
+		text = L["Guild bank: you %s %s points (%s in, %s out)."]:format(net > 0 and L["earned"] or L["spent"],
+			U.Points(math.abs(net)), U.Points(v.gained), U.Points(v.spent))
 	end
 	local row = ns.Stats.Mine(g, "season")
 	if row then
-		U.Print(L["You earned %s points. Season: %s points, #%s, %s."], U.Points(mine), U.Points(row.points),
-			row.place or "-", row.tierName)
-	else
-		U.Print(L["You earned %s points."], U.Points(mine))
+		text = text .. " " .. L["Season: %s points, #%s, %s."]:format(U.Points(row.points), row.place or "-",
+			row.tierName)
+	end
+	U.Print(text)
+end
+
+local function SummarySoon(g)
+	if summaryTimer then
+		summaryTimer:Cancel()
+	end
+	summaryTimer = C_Timer.NewTimer(SUMMARY_WAIT, function()
+		summaryTimer = nil
+		Summary(g)
+	end)
+end
+
+ns.On("SCANNED", function(g, count, mine, gained, spent)
+	if gained == 0 and spent == 0 then
+		return
+	end
+	visit = visit or { gained = 0, spent = 0 }
+	visit.gained, visit.spent = visit.gained + gained, visit.spent + spent
+	if not ns.Scan.IsOpen() then
+		-- A read that ended after the bank closed (or one away from it).
+		SummarySoon(g)
+	end
+end)
+
+ns.On("BANK_CLOSED", function()
+	if visit then
+		SummarySoon(ns.guild)
+	end
+end)
+
+-- Open again before the summary went out: the visit goes on.
+ns.On("BANK_OPENED", function()
+	if summaryTimer then
+		summaryTimer:Cancel()
+		summaryTimer = nil
 	end
 end)
 
@@ -177,6 +231,12 @@ local OPTIONS = {
 	share = { "sync", L["sharing records with guild mates"] },
 	minimap = { "minimap", L["the minimap button"] },
 	debug = { "debug", L["debug messages"] },
+	asks = { "asks", L["messages when someone asks for an item you hold"] },
+	fill = { "fill", L["messages about requests to the guild you could fill"] },
+	updates = { "updates", L["messages about your requests, held items and handovers"] },
+	login = { "login", L["the list of what's waiting on you at login"] },
+	sound = { "sound", L["the sound with request messages"] },
+	results = { "raffle", L["messages when a guild raffle is drawn"] },
 }
 
 local commands = {}
@@ -192,8 +252,11 @@ function commands.help()
 	U.Print(L["/donor bank - what is in the guild bank"])
 	U.Print(L["/donor held - items guild mates hold for the guild, and requests for them"])
 	U.Print(L["/donor hold <item> [count] [note] - hold an item from your bags for the guild; /donor unhold <item> stops"])
+	U.Print(L["/donor ask <item or enchant> [count] [note] - ask the whole guild for an item nobody holds, or an enchant"])
+	U.Print(L["/donor raffle - the guild raffle: who's in the next one, and the ones drawn before"])
 	U.Print(L["/donor settings - the settings page"])
-	U.Print(L["/donor tooltip | notify | share | minimap | debug - turn an option on or off"])
+	U.Print(L["/donor tooltip | share | minimap | debug - turn an option on or off"])
+	U.Print(L["/donor notify | asks | fill | updates | login | sound | results - turn a kind of message on or off"])
 	U.Print(L["Officers: /donor adjust <name> <points> [reason], credit <name> <gold or count item> [reason], value <item> <points|clear>, wanted <item> <multiplier> [goal] | off, season [name], exclude | include | resetpoints <name>, set gold|withdraw|repair|tiers <value>, prices"])
 	U.Print(L["Guild master: /donor officers <highest rank number that counts as officer> (0 is the guild master)"])
 end
@@ -344,6 +407,10 @@ function commands.held()
 	ns.UI.Show("held")
 end
 
+function commands.raffle()
+	ns.UI.Show("raffle")
+end
+
 -- "/donor hold [Item] 2 for raid night": the item, then a count and a note.
 function commands.hold(args)
 	if not Guild() then return end
@@ -355,6 +422,26 @@ function commands.hold(args)
 	local rest = args:gsub("|c.-|r", ""):gsub("item:[%d:%-]+", ""):gsub("^%s+", ""):gsub("%s+$", "")
 	local count, note = rest:match("^(%d+)%s*(.*)$")
 	ns.Held.List(id, tonumber(count) or 1, count and note or rest)
+end
+
+-- "/donor ask [Item] 2 for my alt", or "/donor ask [Enchant] for my sword":
+-- asks the whole guild.
+function commands.ask(args)
+	if not Guild() then return end
+	local s = not args:find("item:", 1, true) and ns.Held.ParseEnchant(args)
+	if s then
+		local note = args:gsub("|c.-|r", ""):gsub("|H.-|h.-|h", ""):gsub("^%s+", ""):gsub("%s+$", "")
+		ns.Held.NeedEnchant(s, note ~= "" and note or nil)
+		return
+	end
+	local id = U.ParseItem(args)
+	if not id then
+		U.Print(L["Usage: /donor ask <item link> [count] [note]"])
+		return
+	end
+	local rest = args:gsub("|c.-|r", ""):gsub("item:[%d:%-]+", ""):gsub("^%s+", ""):gsub("%s+$", "")
+	local count, note = rest:match("^(%d+)%s*(.*)$")
+	ns.Held.Need(id, tonumber(count) or 1, count and note or rest)
 end
 
 function commands.unhold(args)

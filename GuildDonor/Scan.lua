@@ -90,17 +90,22 @@ local function Finish()
 	if not byTab then
 		return
 	end
-	local count, mine = 0, 0
+	local count, gained, spent = 0, 0, 0
 	local g = ns.guild
 	local st = ns.Officer.Settings(g)
 	-- Only what you just did counts for the message, not old lines read for
-	-- the first time.
+	-- the first time: points gained by your deposits, spent on withdrawals.
 	local recent = U.Now() - 2 * U.HOUR
 	for tab, lines in pairs(byTab) do
 		count = count + #lines
 		for _, e in ipairs(lines) do
 			if e.hi >= recent and ns.Roster.IsMe(U.NameKey(e.n)) then
-				mine = mine + (ns.Stats.EventPoints(g, e, tab, st) or 0)
+				local points = ns.Stats.EventPoints(g, e, tab, st) or 0
+				if points > 0 then
+					gained = gained + points
+				else
+					spent = spent - points
+				end
 			end
 		end
 	end
@@ -109,7 +114,7 @@ local function Finish()
 	end
 	ns.Debug("read %d new log lines", count)
 	ns.Sync.Announce(byTab)
-	ns.Fire("SCANNED", g, count, mine)
+	ns.Fire("SCANNED", g, count, gained - spent, gained, spent)
 end
 
 local function Next()
@@ -259,6 +264,7 @@ function Scan.Closed()
 	end
 	queue = {}
 	tries = {}
+	ns.Fire("BANK_CLOSED")
 end
 
 -- GUILDBANKBAGSLOTS_CHANGED, GUILDBANK_UPDATE_MONEY: someone put something

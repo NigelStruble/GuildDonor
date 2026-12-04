@@ -2,7 +2,7 @@
 ## Title: Guild Donor
 ## Notes: Keeps the whole guild bank history, totals what each member gives and takes, and turns donations into points on a guild leaderboard. Shares its records with guild mates who use it.
 ## Author: Vedek
-## Version: 1.1.0
+## Version: 1.2.0
 ## SavedVariables: GuildDonorDB
 ## IconTexture: Interface\Icons\INV_Misc_Coin_02
 
@@ -17,6 +17,7 @@ Comm.lua
 Sync.lua
 Bank.lua
 Held.lua
+Raffle.lua
 Scan.lua
 UI.lua
 Core.lua
