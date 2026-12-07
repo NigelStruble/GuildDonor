@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 1.2.1
 
 - **Ask officers for items from a tab your rank can't take from.** When the guild master sets a guild bank tab so a rank may see it but take nothing out (in Guild Control, withdrawals per day set to 0 for that tab), Guild Donor learns it from the game. Members of that rank click an item in that tab on the Bank page (By tab or Combined) and click **Ask an officer**, with a count and a note. The request shows on the Held page with "Guild bank" as the holder, on item tooltips, and as a gold border on the item in the Bank page.
 - **Officers are told**, in chat and in the list after logging in, under the same setting as requests for items they hold.
