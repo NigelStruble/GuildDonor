@@ -177,7 +177,8 @@ function R.Contributions(g, from, to, basis)
 	end
 	if basis == "points" then
 		for _, give in ipairs(ns.Held.Gives(g)) do
-			if give.t >= from and give.t <= to then
+			-- (Handing over something from the guild bank gives nothing.)
+			if give.t >= from and give.t <= to and not give.bank then
 				Add(give.holder, (ns.Held.GiveValue(g, give)))
 			end
 		end

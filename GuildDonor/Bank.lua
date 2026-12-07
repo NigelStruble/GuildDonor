@@ -10,11 +10,14 @@ local L, U = ns.L, ns.U
 -- it. Which tabs a rank may see is learned at the bank (the game says it for
 -- the player's own rank) and from guild mates, each telling only about the
 -- rank the roster gives them. Until that is known for the player's rank, no
--- tab is shown or kept.
+-- tab is shown or kept. Learned the same way: which of those tabs the rank
+-- may take items from. A tab it may see but take nothing from is one its
+-- members ask officers for items from (Held.lua).
 --
 -- Messages (to the guild channel, like the rest of the sync):
 --   V  with every hello and after a read: the sender's rank and the tabs it
---      may see, the gold, and for each tab it holds the read time and a hash.
+--      may see, the gold, the tabs it may take from, and for each tab it
+--      holds the read time and a hash.
 --   B  one tab: when and by whom it was read, its name and its slots. Sent
 --      after a read for tabs that changed, and to guild mates who hold an
 --      older read and whose rank may see the tab.
@@ -69,6 +72,21 @@ function Bank.ViewMask(g, rank)
 	return v and v.m
 end
 
+-- The tabs a rank may take items from (at least one a day), as a mask, or
+-- nil while nobody has said.
+function Bank.TakeMask(g, rank)
+	local v = g and type(rank) == "number" and Bank.Data(g).view[rank]
+	return v and v.w
+end
+
+-- Whether the player's rank may see a tab but take nothing from it: its
+-- items are asked of officers.
+function Bank.AskOnly(g, tab)
+	local rank = ns.Roster.MyRank()
+	local take = Bank.TakeMask(g, rank)
+	return take ~= nil and Has(Bank.ViewMask(g, rank), tab) and not Has(take, tab)
+end
+
 function Bank.MyMask(g)
 	return Bank.ViewMask(g, ns.Roster.MyRank())
 end
@@ -97,14 +115,23 @@ function Bank.Forget(g)
 	end
 end
 
--- own: what the game said at the bank, which beats anything heard.
-local function Learn(g, rank, mask, t, own)
+-- own: what the game said at the bank, which beats anything heard. take:
+-- the tabs the rank may take from (nil when not said).
+local function Learn(g, rank, mask, t, own, take)
 	local view = Bank.Data(g).view
 	local old = view[rank]
 	if old and old.t >= t and not own then
+		-- What we have, from someone who also says which tabs it may take from.
+		if take and old.w == nil and old.m == mask then
+			old.w = take
+			return true
+		end
 		return false
 	end
-	view[rank] = { m = mask, t = t }
+	if take == nil and old and old.m == mask then
+		take = old.w -- (an older Guild Donor doesn't say)
+	end
+	view[rank] = { m = mask, t = t, w = take }
 	if rank == ns.Roster.MyRank() then
 		Bank.Forget(g)
 	end
@@ -270,7 +297,8 @@ function Bank.SendStamps()
 	local v = type(rank) == "number" and b.view[rank]
 	local head = v and (To36(rank) .. "," .. To36(v.m) .. "," .. To36(v.t)) or ",,"
 	local money = b.money and (To36(b.money.c) .. "," .. To36(b.money.t)) or ","
-	local parts = { "V" .. head .. "," .. money }
+	local take = v and v.w and To36(v.w) or ""
+	local parts = { "V" .. head .. "," .. money .. "," .. take }
 	local tabs = {}
 	for tab in pairs(b.tabs) do
 		tabs[#tabs + 1] = tab
@@ -307,7 +335,7 @@ function handlers.V(body, sender)
 	local rank, mask, t = From36(f[1]), From36(f[2]), From36(f[3])
 	-- Only what the sender says about its own rank counts.
 	if rank and mask and t and t <= now + FUTURE and senderRank == rank then
-		changed = Learn(g, rank, mask, t) or changed
+		changed = Learn(g, rank, mask, t, false, From36(f[6])) or changed
 	end
 	local c, mt = From36(f[4]), From36(f[5])
 	if c and mt and c >= 0 and mt <= now + FUTURE and (not b.money or mt > b.money.t) then
@@ -505,17 +533,24 @@ function Bank.ReadAll()
 	if count == 0 then
 		return -- the bank hasn't loaded its tabs
 	end
-	local mask, tabs = 0, {}
+	local mask, take, known, tabs = 0, 0, true, {}
 	for tab = 1, math.min(count, MaxTabs()) do
-		local _, _, viewable = GetGuildBankTabInfo(tab)
+		local _, _, viewable, _, withdrawals = GetGuildBankTabInfo(tab)
 		if viewable then
 			mask = mask + Bit(tab)
 			tabs[#tabs + 1] = tab
+			-- Items a day the rank may take out (0: none, so they're asked for).
+			withdrawals = tonumber(withdrawals)
+			if not withdrawals then
+				known = false
+			elseif withdrawals ~= 0 then
+				take = take + Bit(tab)
+			end
 		end
 	end
 	local rank = ns.Roster.MyRank()
 	if type(rank) == "number" then
-		Learn(g, rank, mask, U.Now(), true)
+		Learn(g, rank, mask, U.Now(), true, known and take or nil)
 	end
 	local busy = waiting ~= nil or #queue > 0
 	for _, tab in ipairs(tabs) do
@@ -660,6 +695,23 @@ function Bank.Holding(g, id)
 		end
 	end
 	return count, tabs, oldest
+end
+
+-- Where an item (by item ID) is in tabs the player's rank may only ask for,
+-- when last read: the count, and { [tab] = count }.
+function Bank.AskOnlyHolding(g, id)
+	local count, tabs = 0, {}
+	for tab, snap in pairs(Bank.Data(g).tabs) do
+		if Bank.AskOnly(g, tab) then
+			for _, s in pairs(snap.s) do
+				if Bank.KeyID(s.k) == id then
+					count = count + s.c
+					tabs[tab] = (tabs[tab] or 0) + s.c
+				end
+			end
+		end
+	end
+	return count, tabs
 end
 
 function Bank.TabName(g, tab)

@@ -10,7 +10,10 @@ local L, U = ns.L, ns.U
 -- points; credited gold and items (say, a donation sent by mail) count as
 -- deposits. A voided log line counts for nothing. An item held for the guild
 -- and given to someone who asked for it (Held.lua) counts as a deposit by
--- its holder and a withdrawal by whoever asked.
+-- its holder and a withdrawal by whoever asked. An item an officer took out
+-- of the guild bank and handed to someone who asked for it from there is a
+-- withdrawal by whoever asked; the officer gets back what taking it out
+-- cost them (their withdrawal then counts for nothing, as if voided).
 --
 -- Periods: this week (since the weekly reset), this month, this season
 -- (since an officer last started one; all time before the first) and all
@@ -204,10 +207,13 @@ end
 -- credited gold and items counted as gold and items; adjusted is every
 -- officer record, credits included. heldIn and heldOut are the items given
 -- and received from members' bags (counted in itemsIn and itemsOut too).
+-- fromBank: items asked for from the guild bank and received from an officer
+-- (counted in itemsOut); handed: items an officer took out for someone who
+-- asked (taken off their itemsOut).
 local function NewRow(key, name)
 	return {
 		key = key, name = name, points = 0, goldIn = 0, goldOut = 0, repairs = 0,
-		itemsIn = 0, itemsOut = 0, valueIn = 0, valueOut = 0, heldIn = 0, heldOut = 0,
+		itemsIn = 0, itemsOut = 0, valueIn = 0, valueOut = 0, heldIn = 0, heldOut = 0, fromBank = 0, handed = 0,
 		goldPoints = 0, itemPoints = 0, officerPoints = 0, adjusted = 0, last = 0,
 	}
 end
@@ -320,7 +326,8 @@ function St.Board(g, period)
 	end
 
 	-- Held items given for requests: a deposit by the holder, a withdrawal by
-	-- whoever asked.
+	-- whoever asked. From the guild bank: the officer who took it out gets
+	-- back what that cost them, and whoever asked pays for it.
 	for _, give in ipairs(ns.Held.Gives(g)) do
 		-- (An enchant is worth its materials, and counts as them.)
 		local value, loading = ns.Held.GiveValue(g, give)
@@ -328,7 +335,18 @@ function St.Board(g, period)
 			pending = true
 		end
 		local count = ns.Held.GiveCount(give)
-		if Counts(give.holder, give.t) then
+		if give.bank and Counts(give.holder, give.t) then
+			local r = Row(give.holder, St.DisplayName(g, give.holder))
+			local back = value * st.wfac
+			r.points = r.points + back
+			r.itemPoints = r.itemPoints + back
+			r.itemsOut = r.itemsOut - count
+			r.valueOut = r.valueOut - value
+			r.handed = r.handed + count
+			if give.t > r.last then
+				r.last = give.t
+			end
+		elseif Counts(give.holder, give.t) then
 			local r = Row(give.holder, St.DisplayName(g, give.holder))
 			r.points = r.points + value
 			r.itemPoints = r.itemPoints + value
@@ -346,7 +364,11 @@ function St.Board(g, period)
 			r.itemPoints = r.itemPoints + points
 			r.itemsOut = r.itemsOut + count
 			r.valueOut = r.valueOut + value
-			r.heldOut = r.heldOut + count
+			if give.bank then
+				r.fromBank = r.fromBank + count
+			else
+				r.heldOut = r.heldOut + count
+			end
 			if give.t > r.last then
 				r.last = give.t
 			end
@@ -412,7 +434,8 @@ end
 -- Every log line, newest first, as { e, tab, t, member }. A held item given
 -- for a request is two lines on tab St.HELD, with held = the handover: the
 -- holder's (e.k "d") and the receiver's ("w"); e is made up to look like a
--- log line.
+-- log line. (For a request from the guild bank, the "d" line is the officer
+-- who handed it over.)
 function St.Activity(g)
 	local c = Cache(g)
 	if c.activity then

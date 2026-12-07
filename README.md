@@ -87,6 +87,16 @@ in. For WoW: Forever and Burning Crusade Classic Anniversary.
   it given by hand, it counts once you click **Got it** (or **Didn't get
   it**). If the item goes into the guild bank, you're told, and the request
   stays open until it's given or you cancel it.
+- **Ask officers for what your rank can't take out.** A guild can set a
+  bank tab so members may see it but not take from it (in Guild Control,
+  that tab's withdrawals per day at 0 for their rank), keeping it for
+  officers to hand out. On the Bank page, click an item in such a tab (or
+  in Combined) and click **Ask an officer**, with a count and a note.
+  Officers are told. Any of them takes it out and trades or mails it to you
+  (**Mail it** works too), and the request is marked given. You pay for it
+  in points as if you'd taken it out yourself, and taking it out costs the
+  officer nothing. Items someone asked for get a gold border on the Bank
+  page.
 - **Ask for enchants.** When an enchanter with Guild Donor opens their
   Enchanting window, Guild Donor learns the enchants they know and what each
   one takes, and shares it. The **Enchants** page lists them all, with their
@@ -112,12 +122,15 @@ in. For WoW: Forever and Burning Crusade Classic Anniversary.
   raffle back.
 - **Bank tab permissions are kept.** If the guild closes a tab to some ranks,
   Guild Donor doesn't show that tab's contents or its log lines to members
-  of those ranks, and doesn't keep them in their saved data either.
+  of those ranks, and doesn't keep them in their saved data either. Tabs a
+  rank may see but take nothing from are the ones its members ask officers
+  for items from.
 - **Settings.** Checkboxes for every option, on the **Settings** page of the
   window (or right-click the minimap button) and in the game's options
   under AddOns. Under **Messages in chat**, each kind of message Guild Donor
   sends by itself can be turned off: your points and tiers, requests for
-  items you hold, requests to the guild you could fill, what happens to
+  items you hold (and, for officers, from the guild bank), requests to the
+  guild you could fill, what happens to
   your own requests and handovers, the list at login, and the sound with
   requests. Replies to what you do yourself always show.
 - **On the guild bank and the minimap.** A Guild Donor button sits on the
@@ -148,6 +161,10 @@ Guild Donor:
   right-click one to take it back.
 - **Who counts as an officer:** only the guild master can choose which ranks
   count as officers.
+- **Requests from the guild bank:** members ask for items in tabs their
+  rank may see but not take from. Every officer is told, and any of them
+  can fill a request (take the item out and trade or mail it) or decline
+  it, on the Held page.
 
 Changes are only accepted from members whose guild rank makes them
 officers, so nobody else can hand out points.
@@ -202,7 +219,12 @@ Names can be given with or without the surname.
   item lines but your own. If the guild
   changes a rank's tab permissions, Guild Donor follows once someone of that
   rank opens the bank. Points still count every tab, so everyone's
-  leaderboard adds up the same.
+  leaderboard adds up the same. Which tabs a rank may take from is learned
+  the same way, so asking an officer for an item works once someone of your
+  rank has opened the bank with this version.
+- Requests, like held items, are seen by every guild mate with Guild Donor,
+  so a request for an item from a tab says what was asked for and from
+  which tab.
 - What Guild Donor shares goes over the guild's addon channel, which every
   guild mate's game receives. Guild Donor drops what a rank may not see,
   but someone using a tool that shows raw addon messages could still read

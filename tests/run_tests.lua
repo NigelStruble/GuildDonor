@@ -3209,6 +3209,369 @@ test("asking the guild from the Held page, Mail it, and tooltips", function()
 end)
 
 --------------------------------------------------------------------------------
+-- Requests to officers, from guild bank tabs a rank can only ask for
+--------------------------------------------------------------------------------
+
+-- Tab 2 (Consumables) only officers (ranks 0 and 1) may take from; tab 3
+-- only they may see. Mage (rank 4) has read the bank.
+local function AskWorld()
+	local world = BankWorld()
+	world.tabs[2].takeRank = 1
+	world.Put(1, 1, RUNECLOTH, 20)
+	world.Put(2, 1, FLASK, 5)
+	world.Put(2, 2, POTION, 10)
+	world.Put(3, 1, THORIUM, 10)
+	world.Deposit(TANK, 2, FLASK, 5)
+	world.Deposit(TANK, 2, POTION, 10)
+	local vedek, vns = Join(world, VEDEK)
+	local armor, ans = Join(world, ARMOR)
+	local mage, mns = Join(world, MAGE)
+	local tank, tns = Join(world, TANK)
+	world.Advance(2)
+	Read(world, mage)
+	world.Advance(5)
+	return world, vedek, vns, armor, ans, mage, mns, tank, tns
+end
+
+test("bank requests: a tab the rank can see but not take from is one to ask officers for", function()
+	local world, vedek, vns, armor, ans, mage, mns, tank, tns = AskWorld()
+	local g = mns.guild
+	equal(mns.Bank.TakeMask(g, 4), 1, "Mage's rank may take from tab 1 only")
+	check(mns.Bank.AskOnly(g, 2), "tab 2: ask only")
+	check(not mns.Bank.AskOnly(g, 1), "tab 1: they may take from it")
+	check(not mns.Bank.AskOnly(g, 3), "tab 3: they can't even see it")
+	check(not vns.Bank.AskOnly(vns.guild, 2), "an officer's rank may take from tab 2 (not read yet: not known)")
+	Read(world, vedek)
+	equal(vns.Bank.TakeMask(vns.guild, 0), 7, "the guild master may take from every tab")
+	check(not vns.Bank.AskOnly(vns.guild, 2), "so nothing is ask-only for them")
+	local count, tabs = mns.Bank.AskOnlyHolding(g, FLASK)
+	equal(count, 5, "5 flasks where Mage can only ask")
+	equal(tabs[2], 5, "in tab 2")
+	equal(mns.Bank.AskOnlyHolding(g, RUNECLOTH), 0, "runecloth is in a tab Mage may take from")
+	equal(mns.Bank.AskOnlyHolding(g, THORIUM), 0, "thorium is in a tab Mage can't see")
+
+	check(not mns.Held.AskBank(RUNECLOTH, 1), "runecloth: refused")
+	check(mage.Printed("isn't in a guild bank tab your rank can only ask for"), "says why")
+	check(not mns.Held.AskBank(THORIUM, 1), "thorium: refused")
+	check(not mns.Held.AskBank(FLASK, 0), "a count of 0: refused")
+	check(mns.Held.AskBank(FLASK, 2, "for raid night"), "asked for 2 flasks")
+	check(mage.Printed("You asked the officers for 2x"), "the asker is told")
+	check(not mns.Held.AskBank(FLASK, 1), "asking twice: refused")
+	world.Advance(3)
+	check(vedek.Printed("Request: Mage Jones asks for 2x") and vedek.Printed("for raid night")
+		and vedek.Printed("from the guild bank's Consumables"), "an officer is told")
+	check(vedek.Printed("Take it out of the guild bank"), "and what to do")
+	check(armor.Printed("Request: Mage Jones asks for 2x") and armor.Printed("from the guild bank's Tab 2"),
+		"so is another officer (by the tab's number: Armor hasn't got its name)")
+	check(not tank.Printed("from the guild bank's"), "a member who isn't an officer isn't")
+	local a = AskOf(tank, MAGE, FLASK)
+	check(a and a.bank and a.open and a.tab == 2 and a.c == 2 and not a.guild and not a.holder, "but sees it")
+	equal(tns.Held.StateText(a), "Waiting", "waiting")
+	check(not tns.Held.Give(a.id, 1, "t"), "a member who isn't an officer can't fill it")
+	check(not mns.Held.Give(a.id, 1, "x"), "nor can whoever asked")
+	check(not mns.Held.Decline(a.id), "nor decline it")
+	check(not tns.Held.Decline(a.id), "nor can a member")
+	-- More than the bank holds asks for what it holds.
+	check(mns.Held.AskBank(POTION, 50), "asked for 50 potions")
+	equal(AskOf(mage, MAGE, POTION).c, 10, "asks for the 10 the bank holds")
+
+	-- Armor takes the flasks out and trades them over.
+	world.Withdraw(ARMOR, 2, FLASK, 2)
+	world.Put(2, 1, FLASK, 3)
+	armor.SetBag(FLASK, 2)
+	Read(world, armor)
+	world.Advance(5)
+	near(Points(armor, ARMOR), -50, "taking them out costs Armor, as any withdrawal")
+	armor.Trade(mage, { { FLASK, 2 } })
+	world.Advance(6)
+	a = AskOf(mage, MAGE, FLASK)
+	equal(a.state, "done", "the trade marks it given")
+	equal(a.gives[1].w, "t", "by trade")
+	equal(a.gives[1].holder, "armor gurd", "by Armor")
+	check(mage.Printed("Armor Gurd gave you"), "the asker is told")
+	for _, client in ipairs({ vedek, mage, tank }) do
+		near(Points(client, ARMOR), 0, client.fullName .. ": Armor gets back what taking them out cost")
+		near(Points(client, MAGE), -50, client.fullName .. ": Mage pays for them")
+	end
+	local armorRow = Board(mage, "all").byKey["armor gurd"]
+	equal(armorRow.itemsOut, 0, "Armor took nothing out, as far as the leaderboard goes")
+	equal(armorRow.handed, 2, "but handed 2 over")
+	local mageRow = Board(mage, "all").byKey["mage jones"]
+	equal(mageRow.itemsOut, 2, "Mage took 2 out")
+	equal(mageRow.fromBank, 2, "asked for from the guild bank")
+	equal(mageRow.heldOut, 0, "not held items")
+	-- Not a donation, for a raffle that counts points.
+	local given = mns.Raffle.Contributions(g, 0, world.time + 60, "points")
+	equal(given["armor gurd"], nil, "handing it over gives Armor nothing toward a raffle")
+
+	-- The wfac share: half a withdrawal is taken off, and half given back.
+	vns.Officer.Set("wfac", 0.5)
+	world.Advance(3)
+	near(Points(mage, ARMOR), 0, "with withdrawals at half: still nothing for Armor")
+	near(Points(mage, MAGE), -25, "and Mage pays half")
+end)
+
+test("bank requests: by hand, declined, cancelled, and only officers' handovers count", function()
+	local world, vedek, vns, armor, ans, mage, mns, tank, tns = AskWorld()
+	local sleepy, sns = Join(world, SLEEPY)
+	world.Advance(2)
+	mns.Held.AskBank(FLASK, 1)
+	world.Advance(3)
+	local id = AskOf(vedek, MAGE, FLASK).id
+	-- A handover from a member who isn't an officer counts for nothing, even
+	-- passed on by an officer.
+	vns.Held.Receive(vns.guild, { { k = "give", id = "zzzz20-1", a = "Sleepy Oak", t = world.time, ref = id,
+		n = "mage jones", i = FLASK, c = 1, w = "t" } }, "Sleepy Oak-Realm")
+	equal(AskOf(vedek, MAGE, FLASK).given, 0, "not from a member")
+	-- A trade from a member isn't taken for one either.
+	sleepy.SetBag(FLASK, 1)
+	world.Advance(3)
+	sleepy.Trade(mage, { { FLASK, 1 } })
+	world.Advance(6)
+	equal(AskOf(mage, MAGE, FLASK).given, 0, "a member's trade doesn't fill it")
+	near(Points(mage, SLEEPY), 0, "and earns nothing")
+	-- Nor a drop by a member who isn't an officer.
+	vns.Held.Receive(vns.guild, { { k = "drop", id = "zzzz21-1", a = "Tank Smith", t = world.time, ref = id } },
+		"Tank Smith-Realm")
+	equal(AskOf(vedek, MAGE, FLASK).state, "open", "a member's drop doesn't count")
+
+	-- Marked by hand: counts once whoever asked says they got it.
+	check(vns.Held.Give(id, 1, "x"), "an officer marks it given by hand")
+	check(vedek.Printed("it counts once they say they got it"), "the officer is told it waits")
+	world.Advance(3)
+	local a = AskOf(mage, MAGE, FLASK)
+	equal(a.given, 0, "not yet")
+	equal(#a.unconfirmed, 1, "waiting for the asker")
+	equal(mns.Held.StateText(a), "Waiting, given by hand, to confirm", "says so")
+	check(mage.Printed("Vedek Md says they gave you") and mage.Printed("Got it"), "the asker is asked")
+	equal(#mns.Held.ToConfirm(mns.guild), 1, "listed to confirm")
+	check(mns.Held.Confirm(a.unconfirmed[1].id), "the asker confirms")
+	world.Advance(3)
+	a = AskOf(armor, MAGE, FLASK)
+	equal(a.state, "done", "given")
+	near(Points(armor, VEDEK), 25, "the officer gets back a withdrawal's worth (theirs wasn't in the log)")
+	near(Points(armor, MAGE), -25, "the asker pays")
+	-- An officer can take it back.
+	equal(ans.Held.TakeBack(a.id), 1, "taken back")
+	world.Advance(3)
+	near(Points(mage, MAGE), 0, "then it counts for nothing")
+	near(Points(mage, VEDEK), 0, "either way")
+
+	-- Declined by an officer.
+	mns.Held.AskBank(POTION, 3)
+	world.Advance(3)
+	local potion = AskOf(armor, MAGE, POTION)
+	check(ans.Held.Decline(potion.id, "for raids only"), "an officer declines it")
+	world.Advance(3)
+	potion = AskOf(mage, MAGE, POTION)
+	equal(potion.state, "declined", "declined")
+	equal(mns.Held.StateText(potion), "Declined", "says so")
+	check(mage.Printed("Armor Gurd declined your request for"), "the asker is told by whom")
+	-- Cancelled by whoever asked.
+	check(mns.Held.AskBank(POTION, 1), "asked again once declined")
+	world.Advance(3)
+	check(mns.Held.Cancel(AskOf(mage, MAGE, POTION).id), "cancelled")
+	world.Advance(3)
+	equal(AskOf(vedek, MAGE, POTION).state, "cancelled", "everyone sees it cancelled")
+	_ = sns
+end)
+
+test("bank requests: which tabs a rank may take from is shared, and kept from older versions", function()
+	local world = BankWorld()
+	world.tabs[2].takeRank = 1
+	world.Put(2, 1, FLASK, 5)
+	world.roster[#world.roster + 1] = { name = "Rogue Twin", rank = 4, class = "ROGUE" }
+	local mage, mns = Join(world, MAGE)
+	local rogue, rns = Join(world, "Rogue Twin")
+	world.Advance(2)
+	equal(rns.Bank.TakeMask(rns.guild, 4), nil, "not known before anyone of the rank opens the bank")
+	check(not rns.Bank.AskOnly(rns.guild, 2), "so no tab is ask-only")
+	Read(world, mage)
+	world.Advance(10)
+	equal(rns.Bank.TakeMask(rns.guild, 4), 1, "heard from a guild mate of the same rank")
+	check(rns.Bank.AskOnly(rns.guild, 2), "tab 2 is ask-only for Rogue too")
+	equal(rns.Bank.AskOnlyHolding(rns.guild, FLASK), 5, "with the flasks Mage read")
+	check(rns.Held.AskBank(FLASK, 1), "so Rogue can ask for them")
+	-- An older Guild Donor says nothing of it: what is known stays.
+	local U = rns.U
+	rns.Sync.handlers.V("4,3," .. U.To36(world.time + 5) .. ",,", "Mage Jones-Realm")
+	equal(rns.Bank.TakeMask(rns.guild, 4), 1, "kept when a newer word leaves it out")
+	equal(rns.Bank.ViewMask(rns.guild, 4), 3, "the view mask as before")
+	-- What a guild mate of another rank says doesn't count.
+	rns.Sync.handlers.V("4,3," .. U.To36(world.time + 9) .. ",,,3", "Vedek Md-Realm")
+	equal(rns.Bank.TakeMask(rns.guild, 4), 1, "not from another rank")
+	-- A guild mate of the rank who knows it tells one who doesn't yet.
+	rns.Bank.Data(rns.guild).view[4].w = nil
+	rns.Sync.handlers.V("4,3," .. U.To36(world.time + 5) .. ",,,1", "Mage Jones-Realm")
+	equal(rns.Bank.TakeMask(rns.guild, 4), 1, "learned from the same word with it")
+	-- The game not saying how many: not known (and nothing is ask-only).
+	mage.Logout()
+	rogue.Logout()
+	world.tabs[2].takeUnknown = true
+	local fresh = Mock.Client(world, { name = MAGE })
+	local fns = fresh.Login("GuildDonor")
+	world.Advance(1)
+	Read(world, fresh)
+	equal(fns.Bank.ViewMask(fns.guild, 4), 3, "the tabs it may see are learned")
+	equal(fns.Bank.TakeMask(fns.guild, 4), nil, "but not which it may take from")
+	check(not fns.Bank.AskOnly(fns.guild, 2), "unknown: not ask-only")
+end)
+
+test("bank requests: the Bank page asks, the Held page fills, tooltips and the login list", function()
+	local world, vedek, vns, armor, ans, mage, mns, tank, tns = AskWorld()
+	Read(world, vedek)
+	world.Advance(5)
+	mns.UI.Show("bank")
+	local page = mns.UI.pages.bank
+	page.modes.buttons.tabs:Click()
+	page.tabButtons[1]:Click()
+	page.slots[1]:Click()
+	check(not page.askBar:IsShown(), "a tab Mage may take from: no ask bar")
+	page.tabButtons[2]:Click()
+	check((page.tabNote:GetText() or ""):find("click one to ask an officer for it", 1, true), "the note says what to do: %s",
+		page.tabNote:GetText() or "")
+	page.slots[1].scripts.OnEnter(page.slots[1])
+	local text = table.concat(mage.env.GameTooltip.lines, "\n")
+	check(text:find("click to ask an officer for it", 1, true), "the slot's tooltip says so: %s", text)
+	page.slots[1]:Click()
+	check(page.askBar:IsShown(), "a click shows the ask bar")
+	check(page.askText:GetText():find("5 in Consumables", 1, true), "for the flasks in tab 2: %s", page.askText:GetText())
+	page.askCount:SetText("3")
+	page.askNote:SetText("for raid night")
+	page.askButton:Click()
+	check(not page.askBar:IsShown(), "asked: the bar goes")
+	world.Advance(3)
+	local a = AskOf(vedek, MAGE, FLASK)
+	check(a and a.bank and a.c == 3 and a.r == "for raid night" and a.tab == 2, "the request")
+	mns.UI.Refresh()
+	check(page.slots[1].asked:IsShown(), "the slot is marked as asked for")
+	check(not page.slots[2].asked:IsShown(), "the potions aren't")
+	page.slots[1].scripts.OnEnter(page.slots[1])
+	text = table.concat(mage.env.GameTooltip.lines, "\n")
+	check(text:find("Asked for from the guild bank by", 1, true) and text:find("Mage Jones|r 3", 1, true),
+		"the slot says who asked: %s", text)
+	-- Combined: a click on an item from such a tab asks for it too.
+	page.modes.buttons.combined:Click()
+	for _, row in ipairs(page.list.rows) do
+		if row:IsShown() and row.item.key == POTION then
+			row:Click("LeftButton")
+		end
+	end
+	check(page.askBar:IsShown() and not page.note:IsShown(), "Combined: the ask bar in place of the note")
+	check(page.askText:GetText():find("10 in the bank", 1, true), "how many: %s", page.askText:GetText())
+	for _, row in ipairs(page.list.rows) do
+		if row:IsShown() and row.item.key == RUNECLOTH then
+			row:Click("LeftButton")
+		end
+	end
+	check(not page.askBar:IsShown() and page.note:IsShown(), "an item Mage may take: no ask bar")
+	-- Picked, and then gone from the bank: the bar goes.
+	for _, row in ipairs(page.list.rows) do
+		if row:IsShown() and row.item.key == POTION then
+			row:Click("LeftButton")
+		end
+	end
+	check(page.askBar:IsShown(), "potions picked again")
+	world.Withdraw(ARMOR, 2, POTION, 10)
+	world.Put(2, 2, nil)
+	Read(world, mage)
+	world.Advance(3)
+	mns.UI.Refresh()
+	check(not page.askBar:IsShown(), "gone from the bank: no ask bar")
+	page.modes.buttons.tabs:Click()
+
+	-- The Held page: listed from the guild bank; an officer fills it.
+	vns.UI.Show("held")
+	local held = vns.UI.pages.held
+	local r = Cells(held.requests.rows[1])
+	check(r[3]:find("Mage Jones", 1, true) and r[4]:find("Guild bank", 1, true) and r[5]:find("Waiting", 1, true),
+		"listed from the guild bank: %s", table.concat(r, " | "))
+	held.requests.rows[1]:Click("LeftButton")
+	check(held.mail:IsShown() and held.give:IsShown() and held.decline:IsShown() and not held.remove:IsShown(),
+		"an officer may mail it, mark it given or decline it")
+	held.requests.rows[1].scripts.OnEnter(held.requests.rows[1])
+	text = table.concat(vedek.env.GameTooltip.lines, "\n")
+	check(text:find("asked the officers for 3x", 1, true) and text:find("Consumables", 1, true)
+		and text:find("In the guild bank when last read: 5 (Consumables)", 1, true), "the request's tooltip: %s", text)
+	tns.UI.Show("held")
+	tns.UI.pages.held.requests.rows[1]:Click("LeftButton")
+	check(not tns.UI.pages.held.give:IsShown() and not tns.UI.pages.held.decline:IsShown()
+		and not tns.UI.pages.held.mail:IsShown(), "a member who isn't an officer may not")
+	mns.UI.Show("held")
+	mns.UI.pages.held.requests.rows[1]:Click("LeftButton")
+	check(mns.UI.pages.held.cancel:IsShown() and not mns.UI.pages.held.give:IsShown(), "whoever asked may cancel")
+	-- Item tooltips anywhere say who asked for it from the bank.
+	local tt = tank.env.GameTooltip
+	tt:SetOwner(tank.env.CreateFrame("Button"), "ANCHOR_RIGHT")
+	tt:SetHyperlink(Mock.Link(FLASK))
+	text = table.concat(tt.lines, "\n")
+	check(text:find("Asked for from the guild bank by", 1, true), "item tooltip: %s", text)
+
+	-- Officers logging in get the list.
+	local saved = armor.Logout()
+	local again = Mock.Client(world, { name = ARMOR, savedVariables = saved })
+	again.Login("GuildDonor")
+	world.Advance(30)
+	check(again.Printed("Requests from the guild bank, for an officer:") and again.Printed("Mage Jones asks for 3x"),
+		"Armor: the requests from the guild bank")
+	local tankSaved = tank.Logout()
+	local tank2 = Mock.Client(world, { name = TANK, savedVariables = tankSaved })
+	tank2.Login("GuildDonor")
+	world.Advance(30)
+	check(not tank2.Printed("Requests from the guild bank"), "a member isn't")
+
+	-- Mail it, from the officer's bags once taken out.
+	world.Withdraw(VEDEK, 2, FLASK, 3)
+	world.Put(2, 1, FLASK, 2)
+	vedek.SetBag(FLASK, 3)
+	Read(world, vedek)
+	world.Advance(5)
+	vns.UI.Show("held")
+	held.requests.rows[1]:Click("LeftButton")
+	vedek.OpenMailbox()
+	held.buttons.mail:Click()
+	equal(vedek.env.SendMailNameEditBox:GetText(), "Mage Jones", "to the asker")
+	equal(vedek.mailItems[1] and vedek.mailItems[1][2], 3, "3 attached")
+	vedek.SendMailNow()
+	world.Advance(6)
+	a = AskOf(mage, MAGE, FLASK)
+	equal(a.state, "done", "mailed: given")
+	equal(a.gives[1].w, "m", "by mail")
+	near(Points(mage, VEDEK), 0, "Vedek's withdrawal comes back")
+	near(Points(mage, MAGE), -75, "Mage pays")
+
+	-- The Activity page: handed over, and received.
+	mns.UI.Show("activity")
+	local found = {}
+	for _, row in ipairs(mns.UI.pages.activity.list.rows) do
+		if row:IsShown() then
+			local c = Cells(row)
+			if c[3]:find("handed over", 1, true) then
+				found.handed = c
+			elseif c[3]:find("received", 1, true) then
+				found.received = c
+			end
+		end
+	end
+	check(found.handed and found.handed[4]:find("to Mage Jones", 1, true) and found.handed[5]:find("Consumables", 1, true)
+		and found.handed[6]:find("+75", 1, true), "Vedek's line: %s", found.handed and table.concat(found.handed, " | ") or "none")
+	check(found.received and found.received[4]:find("from Vedek Md", 1, true) and found.received[6]:find("-75", 1, true),
+		"Mage's line: %s", found.received and table.concat(found.received, " | ") or "none")
+	-- The leaderboard tooltip says what was asked for.
+	mns.UI.Show("board")
+	for _, row in ipairs(mns.UI.pages.board.list.rows) do
+		if row:IsShown() and row.item.key == "mage jones" then
+			row.scripts.OnEnter(row)
+		end
+	end
+	text = table.concat(mage.env.GameTooltip.lines, "\n")
+	check(text:find("asked for from the guild bank 3", 1, true), "the leaderboard tooltip: %s", text)
+	-- Asking the guild for what's in such a tab points to the Bank page.
+	check(mns.Held.Need(FLASK, 1), "asked the guild for a flask")
+	check(mage.Printed("It's in a guild bank tab your rank can only ask for"), "and is told it's in the bank")
+end)
+
+--------------------------------------------------------------------------------
 -- Enchants
 --------------------------------------------------------------------------------
 

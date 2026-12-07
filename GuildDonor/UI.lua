@@ -515,6 +515,12 @@ local function CreateBoard()
 			GameTooltip:AddDoubleLine(L["Of those, held items given / received"], r.heldIn .. " / " .. r.heldOut,
 				0.7, 0.7, 0.7, 0.7, 0.7, 0.7)
 		end
+		if r.fromBank > 0 then
+			GameTooltip:AddDoubleLine(L["Of those out, asked for from the guild bank"], r.fromBank, 0.7, 0.7, 0.7, 0.7, 0.7, 0.7)
+		end
+		if r.handed > 0 then
+			GameTooltip:AddDoubleLine(L["Taken out for others who asked (not counted)"], r.handed, 0.7, 0.7, 0.7, 0.7, 0.7, 0.7)
+		end
 		GameTooltip:AddDoubleLine(L["Points from items"], U.SignedPoints(r.itemPoints), 1, 0.82, 0, 1, 0.82, 0)
 		if r.officerPoints ~= 0 then
 			GameTooltip:AddLine(" ")
@@ -673,6 +679,20 @@ local function CreateActivity()
 			end
 			GameTooltip:Show()
 			return
+		elseif a.held and a.held.bank then
+			GameTooltip:SetHyperlink("item:" .. a.e.i)
+			GameTooltip:AddLine(" ")
+			GameTooltip:AddLine(L["%s took %s out of the guild bank for %s, who asked for it, and handed it over %s."]:format(
+				ns.Stats.DisplayName(g, a.held.holder), ns.Held.ItemText(a.held.i, a.held.c),
+				ns.Stats.DisplayName(g, a.held.asker), ns.Held.HOW_TEXT[a.held.w] or ""), 1, 1, 1, true)
+			GameTooltip:AddLine(L["Taking it out costs %s nothing; %s pays for it."]:format(
+				ns.Stats.DisplayName(g, a.held.holder), ns.Stats.DisplayName(g, a.held.asker)), 0.7, 0.7, 0.7, true)
+			GameTooltip:AddLine(tostring(date("%b %d %H:%M", a.t)), 0.7, 0.7, 0.7)
+			if ns.Officer.PlayerIsOfficer(g) then
+				GameTooltip:AddLine(L["Right-click to take it back."], 0.5, 0.5, 0.5)
+			end
+			GameTooltip:Show()
+			return
 		elseif a.held then
 			GameTooltip:SetHyperlink("item:" .. a.e.i)
 			GameTooltip:AddLine(" ")
@@ -790,7 +810,12 @@ local function RefreshActivity(page)
 		local dim = void and GREY
 		c[1]:SetText(U.Color(dim, U.When(a.t)))
 		c[2]:SetText(U.Color(dim or U.ClassColor(ns.Roster.Class(a.member)), U.Who(e.n)))
-		if a.held then
+		if a.held and a.held.bank then
+			-- Taken out of the guild bank by an officer for someone who asked.
+			c[3]:SetText(e.k == "d" and L["handed over"] or L["received"])
+			c[4]:SetText((e.k == "d" and L["%s to %s"] or L["%s from %s"]):format(ns.Stats.WhatText(e, a.tab),
+				ns.Stats.DisplayName(g, a.other)))
+		elseif a.held then
 			c[3]:SetText(e.k == "d" and L["gave"] or L["received"])
 			c[4]:SetText((e.k == "d" and L["%s to %s"] or L["%s from %s"]):format(
 				a.held.s and ns.Held.Thing(a.held) or ns.Stats.WhatText(e, a.tab), ns.Stats.DisplayName(g, a.other)))
@@ -803,13 +828,17 @@ local function RefreshActivity(page)
 			row.icon:SetTexture(e.s and ns.Held.EnchantIcon(e.s) or U.ItemIcon(e.i))
 			row.icon:SetDesaturated(void and true or false)
 		end
-		c[5]:SetText(U.Color(dim, ns.Stats.TabName(a.tab)))
+		local bankTab = a.held and a.held.bank and a.held.ask.tab
+		c[5]:SetText(U.Color(dim, bankTab and ns.Bank.TabName(g, bankTab) or ns.Stats.TabName(a.tab)))
 		local points, loading
 		if a.held then
-			-- What it is worth, taken off in part (the withdrawal share) for whoever received it.
+			-- What it is worth, taken off in part (the withdrawal share) for whoever received it
+			-- (and, from the guild bank, given back to the officer who took it out).
 			points, loading = ns.Held.GiveValue(g, a.held)
 			if e.k == "w" then
 				points = -points * st.wfac
+			elseif a.held.bank then
+				points = points * st.wfac
 			end
 		else
 			points, loading = ns.Stats.EventPoints(g, e, a.tab, st)
@@ -970,7 +999,8 @@ end
 -- Bank
 --------------------------------------------------------------------------------
 
-local bankView = { mode = "tabs", tab = nil, search = "", multi = false, sort = "name" }
+-- pick: { i, tab } an item from a tab the player's rank can only ask for, to ask an officer for.
+local bankView = { mode = "tabs", tab = nil, search = "", multi = false, sort = "name", pick = nil }
 
 local SLOT, SLOT_GAP, GROUP_GAP = 36, 4, 10
 local ORANGE = "ffff9933"
@@ -1123,6 +1153,19 @@ local function AddDepositors(tooltip, header, list, left, most)
 	end
 end
 
+-- Who asked for an item from the guild bank, and how many.
+local function AddBankAsks(tooltip, g, id)
+	local asks = id and ns.Held.BankAsks(g, id) or {}
+	if #asks == 0 then
+		return
+	end
+	tooltip:AddLine(" ")
+	tooltip:AddLine(L["Asked for from the guild bank by"], 1, 0.82, 0)
+	for _, a in ipairs(asks) do
+		tooltip:AddDoubleLine(HeldName(g, a.asker), U.Group(a.c - a.given), 1, 1, 1, 1, 1, 1)
+	end
+end
+
 local function SlotButton(parent)
 	local b = CreateFrame("Button", nil, parent)
 	b:SetSize(SLOT, SLOT)
@@ -1135,6 +1178,14 @@ local function SlotButton(parent)
 	b.icon:SetPoint("BOTTOMRIGHT", -1, 1)
 	b.count = b:CreateFontString(nil, "OVERLAY", "NumberFontNormal")
 	b.count:SetPoint("BOTTOMRIGHT", -2, 2)
+	-- A gold border: someone asked for this item from the guild bank.
+	b.asked = b:CreateTexture(nil, "OVERLAY")
+	b.asked:SetTexture("Interface\\Buttons\\UI-ActionButton-Border")
+	b.asked:SetBlendMode("ADD")
+	b.asked:SetVertexColor(1, 0.82, 0)
+	b.asked:SetSize(SLOT * 1.8, SLOT * 1.8)
+	b.asked:SetPoint("CENTER")
+	b.asked:Hide()
 	b:SetHighlightTexture("Interface\\Buttons\\ButtonHilight-Square", "ADD")
 	b:SetScript("OnEnter", function(self)
 		local listing = self.held
@@ -1164,6 +1215,11 @@ local function SlotButton(parent)
 			end
 			local list, left = ns.Stats.Depositors(g, ns.Bank.KeyID(self.key), { [tab] = snap.t }, count)
 			AddDepositors(tooltip, L["Deposited by (all %s in this tab)"]:format(U.Group(count)), list, left)
+			AddBankAsks(tooltip, g, ns.Bank.KeyID(self.key))
+			if ns.Bank.AskOnly(g, tab) then
+				tooltip:AddLine(L["Your rank can't take items out of this tab: click to ask an officer for it."],
+					0.5, 0.5, 0.5, true)
+			end
 		end)
 	end)
 	b:SetScript("OnLeave", function() GameTooltip:Hide() end)
@@ -1173,6 +1229,12 @@ local function SlotButton(parent)
 			InsertLink(link)
 		elseif self.held then
 			UI.ShowHeld(self.held)
+		elseif self.key and bankView.tab and ns.Bank.AskOnly(Guild(), bankView.tab) then
+			bankView.pick = { i = ns.Bank.KeyID(self.key), tab = bankView.tab }
+			UI.Refresh()
+		elseif bankView.pick then
+			bankView.pick = nil
+			UI.Refresh()
 		end
 	end)
 	return b
@@ -1225,6 +1287,7 @@ local function CreateBank()
 		b:SetScript("OnClick", function()
 			bankView.tab = tab
 			bankView.held = false
+			bankView.pick = nil
 			UI.Refresh()
 		end)
 		page.tabButtons[tab] = b
@@ -1233,6 +1296,7 @@ local function CreateBank()
 	page.heldButton = Button(byTab, L["Held"], 88)
 	page.heldButton:SetScript("OnClick", function()
 		bankView.held = true
+		bankView.pick = nil
 		UI.Refresh()
 	end)
 	local grid = CreateFrame("Frame", nil, byTab)
@@ -1296,11 +1360,26 @@ local function CreateBank()
 			if r.count > 0 then
 				AddDepositors(tooltip, L["Deposited by"], r.by, r.byLeft)
 			end
+			local id = ns.Bank.KeyID(r.key)
+			AddBankAsks(tooltip, g, id)
+			if id and ns.Bank.AskOnlyHolding(g, id) > 0 then
+				tooltip:AddLine(L["Some is in a tab your rank can't take items out of: click to ask an officer for it."],
+					0.5, 0.5, 0.5, true)
+			end
 		end)
 	end
 	page.list.onClick = function(r, button)
 		if button == "LeftButton" and IsModifiedClick and IsModifiedClick("CHATLINK") then
 			InsertLink(KeyLink(r.key))
+			return
+		end
+		local id = ns.Bank.KeyID(r.key)
+		if id and ns.Bank.AskOnlyHolding(Guild(), id) > 0 then
+			bankView.pick = { i = id }
+			UI.Refresh()
+		elseif bankView.pick then
+			bankView.pick = nil
+			UI.Refresh()
 		end
 	end
 
@@ -1310,6 +1389,50 @@ local function CreateBank()
 	page.message = Text(page, "GameFontDisable", "CENTER")
 	page.message:SetPoint("TOP", 0, -120)
 	page.message:SetWidth(WIDTH - 80)
+
+	-- Asking an officer for the item picked, from a tab the player's rank
+	-- can only ask for (in place of the note while it shows).
+	local ask = CreateFrame("Frame", nil, page)
+	ask:SetPoint("BOTTOMLEFT", 0, 0)
+	ask:SetSize(WIDTH - 30, 26)
+	ask:Hide()
+	page.askBar = ask
+	page.askText = Text(ask, "GameFontHighlightSmall")
+	page.askText:SetPoint("LEFT", 2, 0)
+	page.askText:SetWidth(290)
+	page.askText:SetWordWrap(false)
+	local countLabel = Text(ask, "GameFontNormalSmall")
+	countLabel:SetText(L["Count"])
+	countLabel:SetPoint("LEFT", page.askText, "RIGHT", 8, 0)
+	page.askCount = Edit(ask, 36)
+	page.askCount:SetPoint("LEFT", countLabel, "RIGHT", 8, 0)
+	page.askCount:SetText("1")
+	local noteLabel = Text(ask, "GameFontNormalSmall")
+	noteLabel:SetText(L["Note"])
+	noteLabel:SetPoint("LEFT", page.askCount, "RIGHT", 10, 0)
+	page.askNote = Edit(ask, 150)
+	page.askNote:SetPoint("LEFT", noteLabel, "RIGHT", 8, 0)
+	page.askButton = Button(ask, L["Ask an officer"], 120)
+	page.askButton:SetPoint("LEFT", page.askNote, "RIGHT", 8, 0)
+	page.askButton:SetScript("OnClick", function()
+		local pick = bankView.pick
+		if pick and ns.Held.AskBank(pick.i, tonumber(page.askCount:GetText()) or 1, page.askNote:GetText(), pick.tab) then
+			bankView.pick = nil
+			page.askCount:SetText("1")
+			page.askNote:SetText("")
+			UI.Refresh()
+		end
+	end)
+	page.askButton:SetScript("OnEnter", function(self)
+		GameTooltip:SetOwner(self, "ANCHOR_TOP")
+		GameTooltip:AddLine(L["Ask an officer"], 1, 1, 1)
+		GameTooltip:AddLine(L["Your rank can't take this out of the guild bank. Officers are told; one of them takes it out and trades or mails it to you, and it's marked given. You pay for it in points, as if you'd taken it out."],
+			nil, nil, nil, true)
+		GameTooltip:Show()
+	end)
+	page.askButton:SetScript("OnLeave", function()
+		GameTooltip:Hide()
+	end)
 	return page
 end
 
@@ -1366,6 +1489,7 @@ local function RefreshByTab(page, g, mask)
 		end)
 		for slot, button in ipairs(page.slots) do
 			local listing = list[slot]
+			button.asked:Hide()
 			button.key, button.held = nil, listing
 			button.icon:SetTexture(listing and U.ItemIcon(listing.i) or nil)
 			button.count:SetText(listing and listing.c > 1 and tostring(listing.c) or "")
@@ -1387,14 +1511,22 @@ local function RefreshByTab(page, g, mask)
 		return
 	end
 	local snap = bankView.tab and b.tabs[bankView.tab]
+	local asked = {} -- [item] = true: asked for from the guild bank
+	for _, a in ipairs(ns.Held.BankAsks(g)) do
+		asked[a.i] = true
+	end
 	for slot, button in ipairs(page.slots) do
 		local s = snap and snap.s[slot]
 		button.key, button.held = s and s.k, nil
 		button.icon:SetTexture(s and U.ItemIcon(ns.Bank.KeyID(s.k)) or nil)
 		button.count:SetText(s and s.c > 1 and tostring(s.c) or "")
+		button.asked:SetShown(s and asked[ns.Bank.KeyID(s.k)] or false)
 	end
 	if #visible == 0 then
 		page.tabNote:SetText(L["Your rank can't see any tab of the guild bank."])
+	elseif snap and ns.Bank.AskOnly(g, bankView.tab) then
+		page.tabNote:SetText(L["Read %s by %s. Your rank can't take items out of this tab: click one to ask an officer for it. Hover an item to see who put it in; shift-click links it."]:format(
+			U.Ago(snap.t), snap.r ~= "" and snap.r or L["a guild mate"]))
 	elseif snap then
 		page.tabNote:SetText(L["Read %s by %s. Hover an item to see who put it in; shift-click links it."]:format(U.Ago(snap.t),
 			snap.r ~= "" and snap.r or L["a guild mate"]))
@@ -1566,6 +1698,22 @@ local function RefreshBank(page)
 		page.byTab:Show()
 		RefreshByTab(page, g, mask)
 	end
+	-- The item picked to ask an officer for, while it's still in such a tab.
+	local pick = bankView.pick
+	local there, tabs = 0, {}
+	if pick then
+		there, tabs = ns.Bank.AskOnlyHolding(g, pick.i)
+	end
+	if there == 0 then
+		bankView.pick, pick = nil, nil
+	end
+	page.askBar:SetShown(pick ~= nil)
+	page.note:SetShown(pick == nil)
+	if pick then
+		local tab = pick.tab and tabs[pick.tab] and pick.tab
+		page.askText:SetText(L["Ask for %s (%s)"]:format(U.ItemLink(pick.i) or ns.Held.ItemText(pick.i),
+			tab and L["%d in %s"]:format(tabs[tab], ns.Bank.TabName(g, tab)) or L["%d in the bank"]:format(there)))
+	end
 end
 
 --------------------------------------------------------------------------------
@@ -1585,7 +1733,7 @@ local SETTINGS = {
 	{
 		title = L["Messages in chat"],
 		{ "notify", L["Tell me the points my deposits earn and when I reach a new tier"] },
-		{ "asks", L["Tell me when someone asks for an item I hold"] },
+		{ "asks", L["Tell me about requests for items I hold, or (officers) from the guild bank"] },
 		{ "fill", L["Tell me about requests to the guild I could fill (items I have, enchants I know)"] },
 		{ "updates", L["Tell me what happens to my requests, held items and handovers"] },
 		{ "login", L["When I log in, list what's waiting on me"] },
@@ -1818,6 +1966,9 @@ local function CreateHeld()
 			if a.guild then
 				tooltip:AddLine(L["%s asked the guild for %s"]:format(HeldName(g, a.asker), ns.Held.Thing(a)),
 					1, 0.82, 0, true)
+			elseif a.bank then
+				tooltip:AddLine(L["%s asked the officers for %s from the guild bank's %s"]:format(HeldName(g, a.asker),
+					ns.Held.ItemText(a.i, a.c), a.tab and ns.Bank.TabName(g, a.tab) or "?"), 1, 0.82, 0, true)
 			else
 				tooltip:AddLine(L["%s asked %s for %s"]:format(HeldName(g, a.asker), HeldName(g, a.holder),
 					ns.Held.ItemText(a.i, a.c)), 1, 0.82, 0, true)
@@ -1828,7 +1979,7 @@ local function CreateHeld()
 			tooltip:AddDoubleLine(L["Asked"], date("%b %d %H:%M", a.t), 0.7, 0.7, 0.7, 1, 1, 1)
 			for _, give in ipairs(a.gives) do
 				tooltip:AddDoubleLine(L["Given: %d %s"]:format(give.c, ns.Held.HOW_TEXT[give.w] or "")
-					.. (a.guild and (" " .. L["by %s"]:format(HeldName(g, give.holder))) or ""),
+					.. ((a.guild or a.bank) and (" " .. L["by %s"]:format(HeldName(g, give.holder))) or ""),
 					date("%b %d %H:%M", give.t), 0.4, 1, 0.4, 1, 1, 1)
 			end
 			for _, u in ipairs(a.unconfirmed or {}) do
@@ -1837,6 +1988,17 @@ local function CreateHeld()
 			end
 			if (a.inBank or 0) > 0 then
 				tooltip:AddLine(L["%d put in the guild bank since it was asked for."]:format(a.inBank), 0.7, 0.7, 0.7, true)
+			end
+			if a.bank and a.open then
+				-- Where it is, as the player's own last read of the tabs they may see says.
+				local count, tabs = ns.Bank.Holding(g, a.i)
+				local names = {}
+				for tab in pairs(tabs) do
+					names[#names + 1] = ns.Bank.TabName(g, tab)
+				end
+				table.sort(names)
+				tooltip:AddLine(count > 0 and L["In the guild bank when last read: %d (%s)"]:format(count, table.concat(names, ", "))
+					or L["Not in the guild bank tabs you can see, as last read."], 0.7, 0.7, 0.7, true)
 			end
 			tooltip:AddDoubleLine(L["State"], ns.Held.StateText(a), 0.7, 0.7, 0.7, 1, 1, 1)
 			if a.closedBy and a.state ~= "done" then
@@ -1885,7 +2047,7 @@ local function CreateHeld()
 		local g = Guild()
 		local a = SelectedAsk(g)
 		if a then
-			local text = a.guild
+			local text = (a.guild or a.bank)
 				and L["Mark %s as given to %s? Trades and mail are noticed by themselves; this one counts once they say they got it."]
 				or L["Mark %s as given to %s? Trades and mail are noticed by themselves, so this is for handing it over some other way."]
 			Confirm(text:format(ns.Held.ItemText(a.i, a.c - a.given), ns.Stats.DisplayName(g, a.asker)),
@@ -1942,7 +2104,7 @@ local function CreateHeld()
 		local g = Guild()
 		local a = SelectedAsk(g)
 		if a then
-			local text = a.guild
+			local text = (a.guild or a.bank)
 				and L["Take back what was given to %s for this request? It will count for no points."]:format(
 					ns.Stats.DisplayName(g, a.asker))
 				or L["Take back what %s gave %s for this request? It will count for no points."]:format(
@@ -2088,7 +2250,8 @@ local function RefreshHeld(page)
 		c[1]:SetText(U.When(a.t))
 		c[2]:SetText(ns.Held.Thing(a))
 		c[3]:SetText(HeldName(g, a.asker))
-		c[4]:SetText(a.guild and U.Color(HELD_COLOR, L["The guild"]) or HeldName(g, a.holder))
+		c[4]:SetText(a.guild and U.Color(HELD_COLOR, L["The guild"]) or a.bank and U.Color(GOLD_TEXT, L["Guild bank"])
+			or HeldName(g, a.holder))
 		c[5]:SetText(U.Color(STATE_COLOR[a.state] or GREY, ns.Held.StateText(a)))
 		if a == picked then
 			row:LockHighlight()
@@ -2099,17 +2262,17 @@ local function RefreshHeld(page)
 
 	local a = picked
 	-- The holder fills a request to them; anyone but whoever asked fills one
-	-- to the guild (an enchant, if they know it; it can't be mailed).
-	local canGive = a and a.open and (a.holder == me or (a.guild and a.asker ~= me))
-		and (not a.s or ns.Held.Knows(g, me, a.s)) or false
+	-- to the guild (an enchant, if they know it; it can't be mailed); an
+	-- officer, one from the guild bank.
+	local canGive = a and ns.Held.CanFill(g, a, me) or false
 	page.mail:SetShown(canGive and a ~= nil and not a.s)
 	page.give:SetShown(canGive)
-	page.decline:SetShown(a and a.open and a.holder == me or false)
+	page.decline:SetShown(a and a.open and (a.holder == me or (a.bank and canGive)) or false)
 	page.cancel:SetShown(a and a.open and a.asker == me or false)
 	local toConfirm = a and a.asker == me and a.unconfirmed and #a.unconfirmed > 0 or false
 	page.gotIt:SetShown(toConfirm)
 	page.notGot:SetShown(toConfirm)
-	page.remove:SetShown(a and a.open and officer and a.holder ~= me and a.asker ~= me or false)
+	page.remove:SetShown(a and a.open and officer and a.holder ~= me and a.asker ~= me and not a.bank or false)
 	page.takeBack:SetShown(a and #a.gives > 0 and (officer or (a.holder ~= nil and a.holder == me)) or false)
 	InRow(page.actBar, { page.mail, page.give, page.decline, page.gotIt, page.notGot, page.cancel, page.remove,
 		page.takeBack })
@@ -3078,6 +3241,8 @@ local function AddHeldStock(tooltip, id)
 	end
 	Block(L["Held for the guild by"], ns.Held.ForItem(g, id), function(l) return l.holder end, function(l) return l.c end)
 	Block(L["Asked of the guild by"], ns.Held.Needs(g, id), function(a) return a.asker end,
+		function(a) return a.c - a.given end)
+	Block(L["Asked for from the guild bank by"], ns.Held.BankAsks(g, id), function(a) return a.asker end,
 		function(a) return a.c - a.given end)
 end
 

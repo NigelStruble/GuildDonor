@@ -20,23 +20,29 @@ local L, U = ns.L, ns.U
 --   k = "need": i, c, r: a request to the whole guild, for an item nobody
 --               holds; anyone may fill it. Or s (an enchant's spell) for an
 --               enchant, which enchanters who know it may fill.
+--   k = "bank": i, c, r, b (the tab): a request to officers for an item in
+--               a guild bank tab the author's rank may see but take nothing
+--               from; any officer may fill it (taking it out and handing it
+--               over).
 --   k = "give": ref (the ask or need), n (who asked), i or s, c, w (how:
 --               "t" trade, "m" mail, "x" marked by hand); for an enchant, m
 --               (the materials the enchanter supplied, which its points are)
 --   k = "craft": m, the enchants the author knows and what each takes
 --               ("<spell>-<materials>/..."); only an author's newest is kept
---   k = "got":  ref (a give marked by hand for a need): whoever asked says
---               they got it, and only then does it count
---   k = "drop": ref, r: an ask or need cancelled by whoever asked, an ask
---               declined by the holder, either removed by an officer; a give
---               taken back by whoever gave it or an officer, or (a need's,
---               marked by hand and not yet confirmed) turned down by whoever
---               asked; a hold taken down by an officer.
+--   k = "got":  ref (a give marked by hand for a need or a bank request):
+--               whoever asked says they got it, and only then does it count
+--   k = "drop": ref, r: an ask, need or bank request cancelled by whoever
+--               asked, an ask declined by the holder, a bank request declined
+--               by an officer, any of them removed by an officer; a give taken
+--               back by whoever gave it or an officer, or (a need's or bank
+--               request's, marked by hand and not yet confirmed) turned down
+--               by whoever asked; a hold taken down by an officer.
 --
--- Who counts: a hold is about its author's own bags, an ask, a need and a
--- got are their author's, a give counts only from the holder the ask was
--- made to (or for a need, from anyone but whoever asked), and a drop only
--- from the people named above. A client takes a record from its author, or
+-- Who counts: a hold is about its author's own bags, an ask, a need, a bank
+-- request and a got are their author's, a give counts only from the holder
+-- the ask was made to (for a need, from anyone but whoever asked; for a bank
+-- request, from an officer other than whoever asked), and a drop only from
+-- the people named above. A client takes a record from its author, or
 -- passed on by an officer (as officer records are), so nobody can make up
 -- records for someone else.
 
@@ -52,7 +58,7 @@ local BANK_GRACE = 5 -- seconds after the guild bank closes that a drop still co
 local SETTLE = 2 -- seconds bags are left to settle before held items are counted
 local AFTER_HANDOVER = 3 -- seconds after a trade or mail before counting again
 
-H.KINDS = { hold = true, ask = true, need = true, give = true, got = true, drop = true, craft = true }
+H.KINDS = { hold = true, ask = true, need = true, bank = true, give = true, got = true, drop = true, craft = true }
 local MAX_CRAFT_TEXT = 12000 -- an enchanter's enchants and their materials
 local WHY = { b = true, g = true, f = true }
 local HOW = { t = true, m = true, x = true }
@@ -135,6 +141,9 @@ function H.Valid(rec)
 			and Whole(rec.c) and rec.c > 0
 	elseif rec.k == "need" then
 		return thing and Whole(rec.c) and rec.c > 0
+	elseif rec.k == "bank" then
+		return type(rec.i) == "number" and Whole(rec.c) and rec.c > 0
+			and (rec.b == nil or (Whole(rec.b) and rec.b >= 1 and rec.b <= ns.Store.MAX_TABS))
 	elseif rec.k == "give" then
 		return type(rec.ref) == "string" and type(rec.n) == "string" and thing and Whole(rec.c) and rec.c > 0
 			and (rec.w == nil or HOW[rec.w] == true) and (rec.m == nil or (type(rec.m) == "string" and #rec.m <= 400))
@@ -191,10 +200,11 @@ end
 -- The state: listings[holder .. "|" .. item] = { holder, i, c, r, w, t, since,
 -- by (an officer who took it down), open (requests waiting), wanted (how many
 -- they ask for) }; list (listings with something held); asks[id] and
--- askList (newest first) = { id, rec, asker, holder, i, c, r, t, given,
--- gives, state ("open", "done", "cancelled", "declined", "removed", "gone"),
--- closedAt, closedBy, why }; gives = { id, rec, holder, asker, i, c, t, w }
--- (the ones that count, for points).
+-- askList (newest first) = { id, rec, asker, holder (to a holder), guild (to
+-- the guild), bank and tab (to officers, from the guild bank), i, c, r, t,
+-- given, gives, state ("open", "done", "cancelled", "declined", "removed",
+-- "gone"), closedAt, closedBy, why }; gives = { id, rec, holder (whoever
+-- gave), asker, i, c, t, w, bank } (the ones that count, for points).
 function H.State(g)
 	local st = cache[g]
 	if st then
@@ -208,10 +218,11 @@ function H.State(g)
 	end
 	table.sort(records, Before)
 
-	-- A need's give marked by hand counts once whoever asked says they got it.
+	-- A need's or bank request's give marked by hand counts once whoever
+	-- asked says they got it.
 	local function NeedOf(give)
 		local need = give and give.k == "give" and byID[give.ref]
-		return need and need.k == "need" and need or nil
+		return need and (need.k == "need" or need.k == "bank") and need or nil
 	end
 	local confirmed = {} -- [give id] = the got record
 	for _, rec in ipairs(records) do
@@ -231,7 +242,7 @@ function H.State(g)
 			local ok
 			if target.k == "ask" then
 				ok = who == Canon(g, target.a) or who == ns.Stats.Canon(g, target.h) or IsOfficer(g, who)
-			elseif target.k == "need" then
+			elseif target.k == "need" or target.k == "bank" then
 				ok = who == Canon(g, target.a) or IsOfficer(g, who)
 			elseif target.k == "give" then
 				local need = NeedOf(target)
@@ -292,14 +303,15 @@ function H.State(g)
 		end
 	end
 
-	-- Requests (to a holder, or to the guild: guild = true and no holder; an
-	-- enchant has s, not i) and what was given for them.
+	-- Requests (to a holder; to the guild: guild = true and no holder, and an
+	-- enchant has s, not i; to officers, from the guild bank: bank = true) and
+	-- what was given for them.
 	for _, rec in ipairs(records) do
-		if rec.k == "ask" or rec.k == "need" then
+		if rec.k == "ask" or rec.k == "need" or rec.k == "bank" then
 			local a = {
 				id = rec.id, rec = rec, asker = Canon(g, rec.a), holder = rec.h and ns.Stats.Canon(g, rec.h),
-				guild = rec.k == "need" or nil, i = rec.i, s = rec.s, c = rec.c, r = rec.r, t = rec.t, given = 0,
-				gives = {}, unconfirmed = {},
+				guild = rec.k == "need" or nil, bank = rec.k == "bank" or nil, tab = rec.b, i = rec.i, s = rec.s,
+				c = rec.c, r = rec.r, t = rec.t, given = 0, gives = {}, unconfirmed = {},
 			}
 			st.asks[rec.id] = a
 			st.askList[#st.askList + 1] = a
@@ -311,8 +323,9 @@ function H.State(g)
 			local giver = Canon(g, rec.a)
 			local same = a.s and rec.s == a.s or (not a.s and rec.i == a.i)
 			local fits = same and ns.Stats.Canon(g, rec.n) == a.asker
-				and (a.guild and giver ~= a.asker or giver == a.holder)
-			if fits and a.guild and rec.w == "x" and not confirmed[rec.id] then
+				and (a.guild and giver ~= a.asker or (a.bank and giver ~= a.asker and IsOfficer(g, giver))
+					or giver == a.holder)
+			if fits and (a.guild or a.bank) and rec.w == "x" and not confirmed[rec.id] then
 				-- Marked by hand: waits for whoever asked to say they got it.
 				a.unconfirmed[#a.unconfirmed + 1] = { id = rec.id, rec = rec, giver = giver, c = rec.c, t = rec.t }
 			elseif fits then
@@ -321,7 +334,7 @@ function H.State(g)
 					a.given = a.given + c
 					local give = {
 						id = rec.id, rec = rec, holder = giver, asker = a.asker, i = a.i, s = a.s, m = rec.m, c = c,
-						t = rec.t, w = rec.w, ask = a,
+						t = rec.t, w = rec.w, ask = a, bank = a.bank,
 					}
 					a.gives[#a.gives + 1] = give
 					a.lastGive = rec.t
@@ -335,13 +348,15 @@ function H.State(g)
 		local listing = a.holder and st.listings[a.holder .. "|" .. a.i]
 		if drop then
 			local who = Canon(g, drop.a)
-			a.state = who == a.asker and "cancelled" or who == a.holder and "declined" or "removed"
+			a.state = who == a.asker and "cancelled" or (who == a.holder or a.bank) and "declined" or "removed"
 			a.closedAt, a.closedBy, a.note = drop.t, drop.a, drop.r
 		elseif a.given >= a.c then
 			a.state, a.closedAt = "done", a.lastGive
 		elseif a.guild then
 			a.state = "open"
 			a.inBank = a.i and H.DepositedSince(g, a.i, a.t) or 0
+		elseif a.bank then
+			a.state = "open"
 		elseif not listing or listing.c == 0 then
 			a.state = "gone"
 			a.why = listing and listing.w
@@ -386,6 +401,35 @@ function H.Needs(g, id)
 	end
 	table.sort(list, function(a, b) return Before(a.rec, b.rec) end)
 	return list
+end
+
+-- Open requests to officers for items from the guild bank, oldest first.
+function H.BankAsks(g, id)
+	local list = {}
+	for _, a in ipairs(H.State(g).askList) do
+		if a.bank and a.open and (not id or a.i == id) then
+			list[#list + 1] = a
+		end
+	end
+	table.sort(list, function(a, b) return Before(a.rec, b.rec) end)
+	return list
+end
+
+-- Whether the player (name key me) may fill a request: the holder one to
+-- them, anyone but whoever asked one to the guild (an enchant, if they know
+-- it), an officer but whoever asked one from the guild bank.
+function H.CanFill(g, a, me)
+	me = me or Me(g)
+	if not a or not a.open or a.asker == me then
+		return false
+	elseif a.holder then
+		return a.holder == me
+	elseif a.bank then
+		return IsOfficer(g, me)
+	elseif a.s then
+		return H.Knows(g, me, a.s)
+	end
+	return a.guild == true
 end
 
 -- An enchant's name, from its spell.
@@ -494,11 +538,16 @@ function H.Fillable(g)
 	return list
 end
 
--- Handovers marked by hand for the player's requests, waiting for them to
--- say they got them: { a (the request), u (the give) }.
+-- Handovers marked by hand for the player's requests (to the guild, or
+-- from the guild bank), waiting for them to say they got them: { a (the
+-- request), u (the give) }.
 function H.ToConfirm(g)
 	local me, list = Me(g), {}
-	for _, a in ipairs(H.Needs(g)) do
+	local asks = H.Needs(g)
+	for _, a in ipairs(H.BankAsks(g)) do
+		asks[#asks + 1] = a
+	end
+	for _, a in ipairs(asks) do
 		if a.asker == me then
 			for _, u in ipairs(a.unconfirmed) do
 				list[#list + 1] = { a = a, u = u }
@@ -534,6 +583,21 @@ function H.Waiting(g)
 	return list
 end
 
+-- Requests from the guild bank the player could fill: an officer's, but
+-- their own.
+function H.BankWaiting(g)
+	local me, list = Me(g), {}
+	if not IsOfficer(g, me) then
+		return list
+	end
+	for _, a in ipairs(H.BankAsks(g)) do
+		if a.asker ~= me then
+			list[#list + 1] = a
+		end
+	end
+	return list
+end
+
 -- Items given for requests, for points (Stats.lua).
 function H.Gives(g)
 	return H.State(g).gives
@@ -561,7 +625,7 @@ function H.StateText(a)
 	elseif a.given > 0 then
 		text = text .. " " .. L["(%d of %d given)"]:format(a.given, a.c)
 	end
-	if a.guild and a.open then
+	if (a.guild or a.bank) and a.open then
 		if #a.unconfirmed > 0 then
 			text = text .. ", " .. L["given by hand, to confirm"]
 		end
@@ -612,6 +676,18 @@ local function GiveState(a, id)
 	end
 end
 
+-- "Mage Jones asks for 2x [Flask] (for Saturday), from the guild bank's Consumables"
+local function BankAskText(g, a)
+	local text = AskText(g, a)
+	if a.tab then
+		return L["%s, from the guild bank's %s"]:format(text, ns.Bank.TabName(g, a.tab))
+	end
+	return L["%s, from the guild bank"]:format(text)
+end
+H.BankAskText = BankAskText
+
+H.HOW_BANK = L["Take it out of the guild bank and trade or mail it to them: Guild Donor marks it given (/donor held)."]
+
 -- "Request to the guild: Mage Jones asks for 2x [Flask] (for Saturday), and you have 5."
 local function NeedText(g, a)
 	if a.s then
@@ -637,6 +713,14 @@ local function Tell(g, records)
 					told[a.id] = true
 					U.Print(L["Request: %s. Trade or mail it to them and Guild Donor marks it given (/donor held)."],
 						AskText(g, a))
+					Ping()
+				end
+			elseif rec.k == "bank" then
+				-- Officers are told: they may take it out.
+				local a = st.asks[rec.id]
+				if a and a.open and not told[a.id] and IsOfficer(g, me) and Wants("asks") then
+					told[a.id] = true
+					U.Print(L["Request: %s. %s"], BankAskText(g, a), H.HOW_BANK)
 					Ping()
 				end
 			elseif rec.k == "need" then
@@ -668,7 +752,7 @@ local function Tell(g, records)
 				local a = st.asks[rec.ref]
 				if a and a.asker == me and st.dropped[rec.ref] == rec then
 					if a.state == "declined" then
-						U.Print(L["%s declined your request for %s."], Name(a.holder), Thing(a))
+						U.Print(L["%s declined your request for %s."], Name(who), Thing(a))
 					else
 						U.Print(L["%s (an officer) removed your request for %s."], rec.a, Thing(a))
 					end
@@ -871,6 +955,54 @@ function H.Ask(holder, id, count, note)
 	return rec
 end
 
+-- Asks the officers for count of an item in the guild bank, in a tab the
+-- player's rank may see but take nothing from (tab, if given, is the one it
+-- was picked in). Any officer may take it out and hand it over.
+function H.AskBank(id, count, note, tab)
+	local g = ns.guild
+	if not g then
+		U.Print(L["You are not in a guild."])
+		return nil
+	end
+	id = U.ParseItem(id)
+	count = tonumber(count) or 1
+	if not id then
+		U.Print(L["Click an item in a tab your rank can only ask for, on the Bank page."])
+		return nil
+	end
+	if count ~= floor(count) or count < 1 or count > MAX_COUNT then
+		U.Print(L["Give how many you need, like 1."])
+		return nil
+	end
+	local there, tabs = ns.Bank.AskOnlyHolding(g, id)
+	if there == 0 then
+		U.Print(L["%s isn't in a guild bank tab your rank can only ask for (as last read)."], ItemText(id))
+		return nil
+	end
+	if not (tab and tabs[tab]) then
+		tab = nil
+		for t, n in pairs(tabs) do
+			if not tab or n > tabs[tab] or (n == tabs[tab] and t < tab) then
+				tab = t
+			end
+		end
+	end
+	local me = Me(g)
+	for _, a in ipairs(H.BankAsks(g, id)) do
+		if a.asker == me then
+			U.Print(L["You already asked for %s from the guild bank."], ItemText(id))
+			return nil
+		end
+	end
+	count = min(count, there)
+	local rec = Add({ k = "bank", i = id, c = count, r = note, b = tab })
+	if rec then
+		U.Print(L["You asked the officers for %s from the guild bank's %s. When one of them trades or mails it to you, it's marked given."],
+			ItemText(id, count), ns.Bank.TabName(g, tab))
+	end
+	return rec
+end
+
 -- The enchant a link stands for: "|Henchant:20034|h..." (or a spell link).
 function H.ParseEnchant(text)
 	if type(text) ~= "string" then
@@ -954,7 +1086,9 @@ function H.Need(id, count, note)
 	if rec then
 		U.Print(L["You asked the guild for %s. Guild mates who have it are told."], ItemText(id, count))
 		local inBank = ns.Bank.Holding(g, id)
-		if inBank > 0 then
+		if ns.Bank.AskOnlyHolding(g, id) > 0 then
+			U.Print(L["(It's in a guild bank tab your rank can only ask for: click it on the Bank page to ask an officer.)"])
+		elseif inBank > 0 then
 			U.Print(L["(The guild bank had %d when last read, if your rank may take it out.)"], inBank)
 		end
 	end
@@ -974,8 +1108,7 @@ function H.Give(askID, count, how, mats)
 	local st = H.State(g)
 	local a = st.asks[askID]
 	local me = Me(g)
-	if not a or not a.open or not (a.holder == me or (a.guild and a.asker ~= me))
-		or (a.s and not H.Knows(g, me, a.s)) then
+	if not H.CanFill(g, a, me) then
 		U.Print(L["That request isn't waiting on you."])
 		return nil
 	end
@@ -997,7 +1130,7 @@ function H.Give(askID, count, how, mats)
 			seen[a.i] = seen[a.i] - count
 		end
 	end
-	if rec and a.guild and how == "x" then
+	if rec and (a.guild or a.bank) and how == "x" then
 		U.Print(L["%s marked as given to %s; it counts once they say they got it."], Thing(a, count),
 			ns.Stats.DisplayName(g, a.asker))
 	elseif rec then
@@ -1041,11 +1174,11 @@ function H.Cancel(askID)
 	return Drop(askID)
 end
 
--- The holder says no.
+-- The holder says no (or an officer, to a request from the guild bank).
 function H.Decline(askID, reason)
 	local g = ns.guild
 	local a = g and H.State(g).asks[askID]
-	if not a or not a.open or a.holder ~= Me(g) then
+	if not a or not a.open or not (a.holder == Me(g) or (a.bank and H.CanFill(g, a))) then
 		return nil
 	end
 	return Drop(askID, reason)
@@ -1116,8 +1249,9 @@ local function UnitKey(unit)
 	return key
 end
 
--- Items handed to someone (name key): fills their open requests to the
--- player, oldest first.
+-- Items handed to someone (name key): fills their open requests the
+-- player may fill, oldest first.
+local ORDER = { ask = 1, bank = 2, need = 3 } -- to the player as holder, from the guild bank, to the guild
 local function Handed(to, items, how)
 	local g = ns.guild
 	if not g or not to then
@@ -1129,16 +1263,15 @@ local function Handed(to, items, how)
 		return
 	end
 	for id, count in pairs(items) do
-		-- Their requests to the player as holder first, then to the guild.
 		local asks = {}
 		for _, a in ipairs(H.State(g).askList) do
-			if a.open and (a.holder == me or a.guild) and a.asker == to and a.i == id then
+			if a.asker == to and a.i == id and H.CanFill(g, a, me) then
 				asks[#asks + 1] = a
 			end
 		end
 		table.sort(asks, function(a, b)
-			if (a.guild or false) ~= (b.guild or false) then
-				return not a.guild
+			if a.rec.k ~= b.rec.k then
+				return ORDER[a.rec.k] < ORDER[b.rec.k]
 			end
 			return Before(a.rec, b.rec)
 		end)
@@ -1434,13 +1567,12 @@ function H.MailboxOpen()
 end
 
 -- At a mailbox: a mail to whoever asked, with the item attached from the
--- bags, for the holder (or anyone, for a request to the guild) to send
--- (sending it marks the request given).
+-- bags, for the holder (or anyone, for a request to the guild; an officer,
+-- for one from the guild bank) to send (sending it marks the request given).
 function H.MailTo(askID)
 	local g = ns.guild
 	local a = g and H.State(g).asks[askID]
-	local me = g and Me(g)
-	if not a or not a.open or not (a.holder == me or (a.guild and a.asker ~= me)) then
+	if not a or a.s or not H.CanFill(g, a) then
 		U.Print(L["That request isn't waiting on you."])
 		return false
 	end
@@ -1586,9 +1718,15 @@ local function Remind()
 		end
 		-- (Each part only if the player wants that kind of message.)
 		local waiting = Wants("asks") and Untold(H.Waiting(g)) or {}
+		local fromBank = Wants("asks") and Untold(H.BankWaiting(g)) or {}
 		local fillable = Wants("fill") and Untold(H.Fillable(g)) or {}
 		Section(L["%s for items you hold for the guild:"]:format(U.Plural(#waiting, L["request is waiting"],
 			L["requests are waiting"])), waiting, function(a) return AskText(g, a) end)
+		if #fromBank > 0 then
+			-- (Said after its list: it takes the item out first.)
+			Section(L["Requests from the guild bank, for an officer:"], fromBank, function(a) return BankAskText(g, a) end)
+			U.Print(H.HOW_BANK)
+		end
 		Section(L["Requests to the guild you could fill:"], fillable, function(a)
 			return AskText(g, a) .. " " .. (a.s and L["(you know it)"] or L["(you have %d)"]:format(H.Owned(a.i)))
 		end)

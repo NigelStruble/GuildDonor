@@ -231,7 +231,7 @@ local OPTIONS = {
 	share = { "sync", L["sharing records with guild mates"] },
 	minimap = { "minimap", L["the minimap button"] },
 	debug = { "debug", L["debug messages"] },
-	asks = { "asks", L["messages when someone asks for an item you hold"] },
+	asks = { "asks", L["messages when someone asks for an item you hold (or, for officers, from the guild bank)"] },
 	fill = { "fill", L["messages about requests to the guild you could fill"] },
 	updates = { "updates", L["messages about your requests, held items and handovers"] },
 	login = { "login", L["the list of what's waiting on you at login"] },
@@ -293,7 +293,7 @@ function commands.status()
 		end
 	end
 	U.Print(L["Held for the guild: %s, %s (%d waiting on you)."], U.Plural(#held.list, L["listing"], L["listings"]),
-		U.Plural(open, L["open request"], L["open requests"]), #ns.Held.Waiting(g))
+		U.Plural(open, L["open request"], L["open requests"]), #ns.Held.Waiting(g) + #ns.Held.BankWaiting(g))
 	if ns.Comm.Pending() > 0 then
 		U.Print(L["%d message parts waiting to go out."], ns.Comm.Pending())
 	end

@@ -60,7 +60,9 @@ function Mock.World(options)
 		},
 		logMax = options.logMax or 25,
 		-- A tab: name, viewable (false: nobody), maxRank (only ranks 0 to this
-		-- may see it), slots = { [slot] = { itemID, count } }.
+		-- may see it), takeRank (only ranks 0 to this may take items out; the
+		-- rest 0 a day), takeUnknown (the game gives no number), slots = {
+		-- [slot] = { itemID, count } }.
 		tabs = options.tabs or { { name = "Mats", viewable = true }, { name = "Consumables", viewable = true },
 			{ name = "Officers", viewable = true } },
 		money = options.money or 0,
@@ -931,7 +933,13 @@ function Mock.Client(world, options)
 	end
 	env.GetGuildBankTabInfo = function(tab)
 		local t = world.tabs[tab]
-		if t then return t.name, t.icon or 133784, CanView(tab), true, 0, 0, false end
+		if t then
+			local take = (not t.takeRank or MyRank() <= t.takeRank) and 10 or 0
+			if t.takeUnknown then
+				take = nil
+			end
+			return t.name, t.icon or 133784, CanView(tab), true, take, take, false
+		end
 	end
 	-- A tab's items come after QueryGuildBankTab (and then stay current).
 	-- client.answerOnce: as seen on Forever, the bank window asks for the tab
